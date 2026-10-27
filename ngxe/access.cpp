@@ -57,7 +57,7 @@ bool allowed(void *vnode, bool executable) {
 int checkOpen(void *cred, void *vnode, void *label, int mode) {
     const int result = originalOpen(cred, vnode, label, mode);
     if (result == 1 && XeDataPolicy::readOnly(mode) && allowed(vnode, false)) {
-        if (OSIncrementAtomic(&readGrants) < 4) SYSLOG("ngca", "GPU Data read admitted");
+        if (OSIncrementAtomic(&readGrants) < 4) SYSLOG("ngxe", "GPU Data read admitted");
         return 0;
     }
     return result;
@@ -65,7 +65,7 @@ int checkOpen(void *cred, void *vnode, void *label, int mode) {
 int checkMap(void *cred, void *file, void *label, int prot, int flags, uint64_t offset, int *maxprot) {
     const int result = originalMap(cred, file, label, prot, flags, offset, maxprot);
     if (result == 1 && XeDataPolicy::executeOnly(prot, flags) && allowed(fileVnode(file), true)) {
-        if (OSIncrementAtomic(&mapGrants) < 4) SYSLOG("ngca", "GPU Data executable map admitted");
+        if (OSIncrementAtomic(&mapGrants) < 4) SYSLOG("ngxe", "GPU Data executable map admitted");
         return 0;
     }
     return result; // Preserve maxprot and every other MAC policy, including AMFI.
@@ -93,10 +93,10 @@ void XeDataAccess::processKernel(KernelPatcher &p) {
     p.clearError();
     signatureValid = reinterpret_cast<decltype(signatureValid)>(p.solveSymbol(KernelPatcher::KernelID, "_cs_valid"));
     p.clearError();
-    IORegistryEntry::getRegistryRoot()->setProperty("NGCompilerAccessWebKitIdentitySymbols",
+    IORegistryEntry::getRegistryRoot()->setProperty("NGXeWebKitIdentitySymbols",
         signingIdentity && platformBinary && signatureValid);
     enabled = currentProcess && executableVnode && fileVnode && getPath && putVnode;
-    IORegistryEntry::getRegistryRoot()->setProperty("NGCompilerAccessDataAccessSymbols", enabled);
+    IORegistryEntry::getRegistryRoot()->setProperty("NGXeCompilerAccessSymbols", enabled);
 }
 bool XeDataAccess::processKext(KernelPatcher &p, size_t index, mach_vm_address_t address, size_t size) {
     if (index != sandbox.loadIndex) return false;
@@ -121,7 +121,7 @@ bool XeDataAccess::processKext(KernelPatcher &p, size_t index, mach_vm_address_t
         ready = p.routeMultiple(index, routes, arrsize(routes), address, size);
         p.clearError();
     }
-    IORegistryEntry::getRegistryRoot()->setProperty("NGCompilerAccessDataAccess", ready);
-    SYSLOG("ngca", "GPU Data access ready=%d", ready);
+    IORegistryEntry::getRegistryRoot()->setProperty("NGXeCompilerAccess", ready);
+    SYSLOG("ngxe", "GPU Data access ready=%d", ready);
     return true;
 }

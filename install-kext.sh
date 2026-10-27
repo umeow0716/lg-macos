@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")"
 kc=/Library/KernelCollections/AuxiliaryKernelExtensions.kc
 
-for k in kext/build/IVSHMEM compiler-access/build/NGCompilerAccess; do
+for k in kext/build/IVSHMEM ngxe/build/NGXe; do
   n=$(basename $k).kext
   rm -rf /Library/Extensions/$n
   cp -R $k.kext /Library/Extensions/
@@ -23,7 +23,7 @@ if [ -d /tmp/AMFIPass.kext ]; then
 fi
 
 kexts=""
-for k in Lilu AMFIPass NGCompilerAccess NootedGreen AppleIntelTGLGraphics IVSHMEM; do
+for k in Lilu AMFIPass NGXe NootedGreen AppleIntelTGLGraphics IVSHMEM; do
   kexts="$kexts -p /Library/Extensions/$k.kext"
 done
 
