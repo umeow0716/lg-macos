@@ -1,15 +1,29 @@
 #!/bin/sh
-# Install IVSHMEM.kext and rebuild the auxiliary kernel collection (run as root).
+# Install our kexts and rebuild the auxiliary kernel collection (run as root).
 set -eu
 cd "$(dirname "$0")"
 kc=/Library/KernelCollections/AuxiliaryKernelExtensions.kc
 
-rm -rf /Library/Extensions/IVSHMEM.kext
-cp -R kext/build/IVSHMEM.kext /Library/Extensions/
-chown -R root:wheel /Library/Extensions/IVSHMEM.kext
+for k in kext/build/IVSHMEM compiler-access/build/NGCompilerAccess; do
+  n=$(basename $k).kext
+  rm -rf /Library/Extensions/$n
+  cp -R $k.kext /Library/Extensions/
+  chown -R root:wheel /Library/Extensions/$n
+done
+
+# AMFIPass (lets MTLCompilerService load the Mod-signed WhateverXe compiler
+# adapter) only lists kpi.private without importing from it, but kmutil
+# refuses that dependency for the aux collection.
+if [ -d /tmp/AMFIPass.kext ]; then
+  rm -rf /Library/Extensions/AMFIPass.kext
+  cp -R /tmp/AMFIPass.kext /Library/Extensions/
+  plutil -remove OSBundleLibraries.com\\.apple\\.kpi\\.private \
+    /Library/Extensions/AMFIPass.kext/Contents/Info.plist
+  chown -R root:wheel /Library/Extensions/AMFIPass.kext
+fi
 
 kexts=""
-for k in Lilu NootedGreen AppleIntelTGLGraphics IVSHMEM; do
+for k in Lilu AMFIPass NGCompilerAccess NootedGreen AppleIntelTGLGraphics IVSHMEM; do
   kexts="$kexts -p /Library/Extensions/$k.kext"
 done
 
@@ -18,7 +32,7 @@ kmutil create -a x86_64 -V release -n aux -x \
   -S /System/Library/KernelCollections/SystemKernelExtensions.kc \
   -A "$kc.new" $kexts
 
-cp -p "$kc" "$kc.pre-ivshmem"
+cp -p "$kc" "$kc.prev"
 mv -f "$kc.new" "$kc"
 /usr/sbin/kcditto
 kmutil inspect -V release -A "$kc" --show-kext-uuids
