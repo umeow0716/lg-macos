@@ -1,0 +1,523 @@
+/**
+ * Looking Glass
+ * Copyright © 2017-2026 The Looking Glass Authors
+ * https://looking-glass.io
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License as published by the Free
+ * Software Foundation; either version 2 of the License, or (at your option)
+ * any later version.
+ *
+ * This program is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License along
+ * with this program; if not, write to the Free Software Foundation, Inc., 59
+ * Temple Place, Suite 330, Boston, MA 02111-1307 USA
+ */
+
+// ScreenCaptureKit capture for macOS guests. The capture target is the
+// virtual display published by lg-vdisplay (or, failing that, the main
+// display), so the guest renders a desktop of the requested size and refresh
+// rate even without a physical connector.
+
+#import <Foundation/Foundation.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#import <AppKit/AppKit.h>
+
+#include "interface/capture.h"
+#include "interface/platform.h"
+#include "common/debug.h"
+#include "common/event.h"
+#include "common/option.h"
+#include "common/thread.h"
+#include "common/time.h"
+#include "common/util.h"
+
+#include <stdatomic.h>
+#include <string.h>
+
+// Must match lg-vdisplay
+#define LG_VDISPLAY_VENDOR  0x4c47
+#define LG_VDISPLAY_PRODUCT 0x0001
+
+@interface LGStreamOutput : NSObject <SCStreamOutput, SCStreamDelegate>
+@end
+
+struct sck
+{
+  CaptureGetPointerBuffer  getPointerBufferFn;
+  CapturePostPointerBuffer postPointerBufferFn;
+
+  CGDirectDisplayID  displayID;
+  SCStream         * stream;
+  LGStreamOutput   * output;
+  dispatch_queue_t   queue;
+
+  LGEvent          * frameEvent;
+  _Atomic(bool)      stopped;
+  _Atomic(bool)      failed;
+
+  // latest delivered frame, guarded by lock
+  NSLock           * lock;
+  CVPixelBufferRef   latest;
+  CVPixelBufferRef   current;
+
+  unsigned width, height, pitch, dataHeight;
+  unsigned formatVer;
+
+  LGThread * pointerThread;
+};
+
+static struct sck * this = NULL;
+
+@implementation LGStreamOutput
+
+- (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample
+  ofType:(SCStreamOutputType)type
+{
+  if (type != SCStreamOutputTypeScreen || !CMSampleBufferIsValid(sample))
+    return;
+
+  CFArrayRef attachments =
+    CMSampleBufferGetSampleAttachmentsArray(sample, false);
+  if (!attachments || CFArrayGetCount(attachments) == 0)
+    return;
+
+  NSDictionary * info = (__bridge NSDictionary *)
+    CFArrayGetValueAtIndex(attachments, 0);
+  NSNumber * status = info[SCStreamFrameInfoStatus];
+  if (!status || status.integerValue != SCFrameStatusComplete)
+    return;
+
+  CVPixelBufferRef buffer = CMSampleBufferGetImageBuffer(sample);
+  if (!buffer)
+    return;
+
+  CVPixelBufferRetain(buffer);
+  [this->lock lock];
+  if (this->latest)
+    CVPixelBufferRelease(this->latest);
+  this->latest = buffer;
+  [this->lock unlock];
+
+  lgSignalEvent(this->frameEvent);
+}
+
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error
+{
+  DEBUG_ERROR("Capture stream stopped: %s",
+      error.localizedDescription.UTF8String);
+  atomic_store(&this->failed, true);
+  lgSignalEvent(this->frameEvent);
+}
+
+@end
+
+static const char * sck_getName(void)
+{
+  return "ScreenCaptureKit";
+}
+
+static void sck_initOptions(void)
+{
+  struct Option options[] =
+  {
+    {
+      .module         = "sck",
+      .name           = "refresh",
+      .description    = "Maximum capture rate in frames per second",
+      .type           = OPTION_TYPE_INT,
+      .value.x_int    = 144
+    },
+    {0}
+  };
+
+  option_register(options);
+}
+
+static CGDirectDisplayID findVirtualDisplay(void)
+{
+  CGDirectDisplayID displays[16];
+  uint32_t count = 0;
+
+  // lg-vdisplay may still be starting
+  for (int retry = 0; retry < 50; ++retry)
+  {
+    CGGetOnlineDisplayList(16, displays, &count);
+    for (uint32_t i = 0; i < count; ++i)
+      if (CGDisplayVendorNumber(displays[i]) == LG_VDISPLAY_VENDOR &&
+          CGDisplayModelNumber (displays[i]) == LG_VDISPLAY_PRODUCT &&
+          CGDisplayPixelsWide  (displays[i]) > 1)
+        return displays[i];
+    usleep(100000);
+  }
+
+  DEBUG_WARN("lg-vdisplay is not running, capturing the main display");
+  return CGMainDisplayID();
+}
+
+static SCDisplay * findDisplay(CGDirectDisplayID id)
+{
+  __block SCDisplay * found = nil;
+  LGEvent * done = lgCreateEvent(false, 0);
+
+  // the display can take a moment to appear in the shareable content
+  for (int retry = 0; retry < 50 && !found; ++retry)
+  {
+    [SCShareableContent getShareableContentWithCompletionHandler:
+      ^(SCShareableContent * content, NSError * error)
+      {
+        if (error)
+          DEBUG_ERROR("getShareableContent: %s",
+              error.localizedDescription.UTF8String);
+        for (SCDisplay * display in content.displays)
+          if (display.displayID == id)
+            found = display;
+        lgSignalEvent(done);
+      }];
+    lgWaitEvent(done, TIMEOUT_INFINITE);
+    lgResetEvent(done);
+    if (!found)
+      usleep(100000);
+  }
+
+  lgFreeEvent(done);
+  return found;
+}
+
+static int pointerThread(void * opaque);
+
+static bool sck_create(
+  CaptureGetPointerBuffer  getPointerBufferFn,
+  CapturePostPointerBuffer postPointerBufferFn,
+  unsigned                 frameBuffers)
+{
+  DEBUG_ASSERT(!this);
+  this = calloc(1, sizeof(*this));
+  this->getPointerBufferFn  = getPointerBufferFn;
+  this->postPointerBufferFn = postPointerBufferFn;
+  this->frameEvent          = lgCreateEvent(true, 0);
+  this->lock                = [[NSLock alloc] init];
+  this->queue               = dispatch_queue_create("lg.sck",
+      dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+        QOS_CLASS_USER_INTERACTIVE, 0));
+
+  // AppKit is needed for NSCursor; this process never shows any UI
+  [NSApplication sharedApplication];
+  return true;
+}
+
+static bool sck_init(void * ivshmemBase, unsigned * alignSize)
+{
+  @autoreleasepool
+  {
+    this->displayID = findVirtualDisplay();
+    SCDisplay * display = findDisplay(this->displayID);
+    if (!display)
+    {
+      DEBUG_ERROR("The virtual display is not capturable, is the screen "
+          "recording permission granted?");
+      return false;
+    }
+
+    const unsigned refresh = option_get_int("sck", "refresh");
+    this->width  = (unsigned)CGDisplayPixelsWide(display.displayID);
+    this->height = (unsigned)CGDisplayPixelsHigh(display.displayID);
+
+    SCContentFilter * filter = [[SCContentFilter alloc]
+      initWithDisplay:display excludingWindows:@[]];
+
+    SCStreamConfiguration * config = [[SCStreamConfiguration alloc] init];
+    config.width                = this->width;
+    config.height               = this->height;
+    config.minimumFrameInterval = CMTimeMake(1, refresh);
+    config.pixelFormat          = kCVPixelFormatType_32BGRA;
+    config.showsCursor          = NO;
+    config.queueDepth           = 4;
+
+    this->output = [[LGStreamOutput alloc] init];
+    this->stream = [[SCStream alloc] initWithFilter:filter
+      configuration:config delegate:this->output];
+
+    NSError * error = nil;
+    if (![this->stream addStreamOutput:this->output
+        type:SCStreamOutputTypeScreen sampleHandlerQueue:this->queue
+        error:&error])
+    {
+      DEBUG_ERROR("addStreamOutput: %s", error.localizedDescription.UTF8String);
+      return false;
+    }
+
+    atomic_store(&this->stopped, false);
+    atomic_store(&this->failed , false);
+    lgResetEvent(this->frameEvent);
+
+    __block bool started = false;
+    LGEvent * done = lgCreateEvent(false, 0);
+    [this->stream startCaptureWithCompletionHandler:^(NSError * error)
+      {
+        if (error)
+          DEBUG_ERROR("startCapture: %s", error.localizedDescription.UTF8String);
+        started = !error;
+        lgSignalEvent(done);
+      }];
+    lgWaitEvent(done, TIMEOUT_INFINITE);
+    lgFreeEvent(done);
+
+    if (!started)
+      return false;
+
+    ++this->formatVer;
+    DEBUG_INFO("Capture Size     : %u x %u", this->width, this->height);
+  }
+
+  *alignSize = 4096;
+  return true;
+}
+
+static void sck_stop(void)
+{
+  atomic_store(&this->stopped, true);
+  lgSignalEvent(this->frameEvent);
+
+  if (this->pointerThread)
+  {
+    lgJoinThread(this->pointerThread, NULL);
+    this->pointerThread = NULL;
+  }
+}
+
+static bool sck_deinit(void)
+{
+  if (this->stream)
+  {
+    LGEvent * done = lgCreateEvent(false, 0);
+    [this->stream stopCaptureWithCompletionHandler:^(NSError * error)
+      {
+        lgSignalEvent(done);
+      }];
+    lgWaitEvent(done, 1000);
+    lgFreeEvent(done);
+    this->stream = nil;
+    this->output = nil;
+  }
+
+  [this->lock lock];
+  if (this->latest)
+    CVPixelBufferRelease(this->latest);
+  this->latest = NULL;
+  [this->lock unlock];
+
+  if (this->current)
+    CVPixelBufferRelease(this->current);
+  this->current = NULL;
+  return true;
+}
+
+static void sck_free(void)
+{
+  lgFreeEvent(this->frameEvent);
+  free(this);
+  this = NULL;
+}
+
+static CaptureResult sck_capture(
+  unsigned frameBufferIndex,
+  KVMFRFrameBuffer * frame)
+{
+  // LGMP pointer memory only exists once the app is capturing for a client
+  if (!this->pointerThread &&
+      !lgCreateThread("SCKPointer", pointerThread, NULL, &this->pointerThread))
+  {
+    DEBUG_ERROR("Failed to create the pointer thread");
+    return CAPTURE_RESULT_ERROR;
+  }
+
+  if (!lgWaitEvent(this->frameEvent, 1000))
+    return CAPTURE_RESULT_TIMEOUT;
+
+  if (atomic_load(&this->stopped) || atomic_load(&this->failed))
+    return CAPTURE_RESULT_REINIT;
+
+  [this->lock lock];
+  CVPixelBufferRef buffer = this->latest;
+  this->latest = NULL;
+  [this->lock unlock];
+
+  if (!buffer)
+    return CAPTURE_RESULT_TIMEOUT;
+
+  if (this->current)
+    CVPixelBufferRelease(this->current);
+  this->current = buffer;
+  return CAPTURE_RESULT_OK;
+}
+
+static CaptureResult sck_waitFrame(
+  unsigned frameBufferIndex,
+  CaptureFrame * frame,
+  const size_t maxFrameSize)
+{
+  if (atomic_load(&this->stopped) || !this->current)
+    return CAPTURE_RESULT_REINIT;
+
+  const unsigned width  = (unsigned)CVPixelBufferGetWidth (this->current);
+  const unsigned height = (unsigned)CVPixelBufferGetHeight(this->current);
+  const unsigned pitch  = (unsigned)CVPixelBufferGetBytesPerRow(this->current);
+
+  if (width != this->width || height != this->height || pitch != this->pitch)
+  {
+    this->width  = width;
+    this->height = height;
+    this->pitch  = pitch;
+    ++this->formatVer;
+  }
+
+  const unsigned maxHeight = maxFrameSize / pitch;
+  this->dataHeight = min(maxHeight, height);
+
+  frame->formatVer        = this->formatVer;
+  frame->screenWidth      = width;
+  frame->screenHeight     = height;
+  frame->dataWidth        = width;
+  frame->dataHeight       = this->dataHeight;
+  frame->frameWidth       = width;
+  frame->frameHeight      = height;
+  frame->truncated        = maxHeight < height;
+  frame->pitch            = pitch;
+  frame->stride           = pitch / 4;
+  frame->format           = CAPTURE_FMT_BGRA;
+  frame->rotation         = CAPTURE_ROT_0;
+  frame->damageRectsCount = 0;
+  return CAPTURE_RESULT_OK;
+}
+
+static CaptureResult sck_getFrame(
+  unsigned           frameBufferIndex,
+  KVMFRFrameBuffer * frame,
+  const size_t       maxFrameSize,
+  CaptureFrame     * captureFrame)
+{
+  if (!this->current)
+    return CAPTURE_RESULT_REINIT;
+
+  CVPixelBufferLockBaseAddress(this->current, kCVPixelBufferLock_ReadOnly);
+  framebuffer_write(frame, CVPixelBufferGetBaseAddress(this->current),
+      this->dataHeight * this->pitch);
+  CVPixelBufferUnlockBaseAddress(this->current, kCVPixelBufferLock_ReadOnly);
+  return CAPTURE_RESULT_OK;
+}
+
+// Cursor ----------------------------------------------------------------------
+
+static bool sendCursorShape(NSCursor * cursor, CapturePointer * pointer)
+{
+  NSImage * image = cursor.image;
+  if (!image)
+    return false;
+
+  CGImageRef cg = [image CGImageForProposedRect:NULL context:nil hints:nil];
+  if (!cg)
+    return false;
+
+  // render at 1x so the shape matches the non-HiDPI virtual display
+  const NSSize size   = image.size;
+  const unsigned w    = (unsigned)size.width;
+  const unsigned h    = (unsigned)size.height;
+  const unsigned pitch = w * 4;
+
+  void * data;
+  uint32_t bufferSize;
+  if (!this->getPointerBufferFn(&data, &bufferSize) || pitch * h > bufferSize)
+    return false;
+
+  CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+  CGContextRef ctx = CGBitmapContextCreate(data, w, h, 8, pitch, cs,
+      kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+  CGColorSpaceRelease(cs);
+  if (!ctx)
+    return false;
+
+  CGContextClearRect(ctx, CGRectMake(0, 0, w, h));
+  CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg);
+  CGContextRelease(ctx);
+
+  const NSPoint hot = cursor.hotSpot;
+  pointer->shapeUpdate = true;
+  pointer->format      = CAPTURE_FMT_COLOR;
+  pointer->hx          = (unsigned)hot.x;
+  pointer->hy          = (unsigned)hot.y;
+  pointer->width       = w;
+  pointer->height      = h;
+  pointer->pitch       = pitch;
+  return true;
+}
+
+static int pointerThread(void * opaque)
+{
+  NSImage * lastImage = nil;
+  int lastX = INT_MIN, lastY = INT_MIN;
+  bool lastVisible = false;
+
+  while (!atomic_load(&this->stopped))
+  {
+    @autoreleasepool
+    {
+      CapturePointer pointer = { 0 };
+
+      CGEventRef event = CGEventCreate(NULL);
+      const CGPoint loc = CGEventGetLocation(event);
+      CFRelease(event);
+
+      const CGRect bounds = CGDisplayBounds(this->displayID);
+      const int x = (int)(loc.x - bounds.origin.x);
+      const int y = (int)(loc.y - bounds.origin.y);
+      const bool visible = CGRectContainsPoint(bounds, loc);
+
+      NSCursor * cursor = [NSCursor currentSystemCursor];
+      if (cursor && cursor.image != lastImage &&
+          sendCursorShape(cursor, &pointer))
+        lastImage = cursor.image;
+
+      if (x != lastX || y != lastY || visible != lastVisible ||
+          pointer.shapeUpdate)
+      {
+        pointer.positionUpdate = true;
+        pointer.x       = x - (int)(cursor ? cursor.hotSpot.x : 0);
+        pointer.y       = y - (int)(cursor ? cursor.hotSpot.y : 0);
+        pointer.visible = visible;
+        lastX = x;
+        lastY = y;
+        lastVisible = visible;
+      }
+
+      if (pointer.positionUpdate || pointer.shapeUpdate)
+        this->postPointerBufferFn(&pointer);
+    }
+
+    usleep(1000);
+  }
+
+  return 0;
+}
+
+struct CaptureInterface Capture_SCK =
+{
+  .shortName    = "SCK",
+  .asyncCapture = false,
+  .getName      = sck_getName,
+  .initOptions  = sck_initOptions,
+  .create       = sck_create,
+  .init         = sck_init,
+  .stop         = sck_stop,
+  .deinit       = sck_deinit,
+  .free         = sck_free,
+  .capture      = sck_capture,
+  .waitFrame    = sck_waitFrame,
+  .getFrame     = sck_getFrame
+};
