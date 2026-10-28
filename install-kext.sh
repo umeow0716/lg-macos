@@ -34,7 +34,7 @@ kmutil create -a x86_64 -V release -n aux -x \
   -S /System/Library/KernelCollections/SystemKernelExtensions.kc \
   -A "$kc.new" $kexts
 
-cp -p "$kc" "$kc.prev"
+[ -e "$kc" ] && cp -p "$kc" "$kc.prev"
 mv -f "$kc.new" "$kc"
 /usr/sbin/kcditto
 kmutil inspect -V release -A "$kc" --show-kext-uuids
