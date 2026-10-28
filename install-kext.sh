@@ -20,7 +20,7 @@ if [ -d kext/AMFIPass.kext ]; then
   rm -rf /Library/Extensions/AMFIPass.kext
   cp -R kext/AMFIPass.kext /Library/Extensions/
   plutil -remove OSBundleLibraries.com\\.apple\\.kpi\\.private \
-    /Library/Extensions/AMFIPass.kext/Contents/Info.plist
+    /Library/Extensions/AMFIPass.kext/Contents/Info.plist 2>/dev/null || true
   chown -R root:wheel /Library/Extensions/AMFIPass.kext
 fi
 

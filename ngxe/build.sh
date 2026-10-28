@@ -17,7 +17,7 @@ clang++ $KFLAGS -std=c++17 -Wall -Wno-deprecated-declarations -Wno-unused-variab
   -fapple-kext -fno-rtti -fno-exceptions \
   -Xlinker -kext -L$LILU/MacKernelSDK/Library/x86_64 -lkmod -lkmodc++ -lcc_kext \
   -o "$OUT/Contents/MacOS/NGXe" \
-  start.cpp access.cpp render.cpp "$LILU/Library/plugin_start.cpp" build/kmod_info.o
+  start.cpp access.cpp render.cpp lv.cpp "$LILU/Library/plugin_start.cpp" build/kmod_info.o
 cp Info.plist "$OUT/Contents/Info.plist"
 codesign -f -s - "$OUT"
 echo "built $OUT"

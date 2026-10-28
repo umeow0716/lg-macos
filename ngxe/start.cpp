@@ -2,6 +2,7 @@
 // for the Gen12 compiler adapter and Gen12 render fixes for the TGL donor.
 #include "access.hpp"
 #include "render.hpp"
+#include "lv.hpp"
 #include <Headers/kern_api.hpp>
 #include <Headers/plugin_start.hpp>
 
@@ -19,11 +20,16 @@ PluginConfiguration ADDPR(config) {
     []() {
         XeDataAccess::init();
         XeRender::init();
-        lilu.onPatcherLoadForce([](void *, KernelPatcher &p) { XeDataAccess::processKernel(p); });
+        XeLV::init();
+        lilu.onPatcherLoadForce([](void *, KernelPatcher &p) {
+            XeDataAccess::processKernel(p);
+            XeLV::processKernel(p);
+        });
         lilu.onKextLoadForce(nullptr, 0,
             [](void *, KernelPatcher &p, size_t index, mach_vm_address_t address, size_t size) {
                 XeDataAccess::processKext(p, index, address, size);
                 XeRender::processKext(p, index, address, size);
+                XeLV::processKext(p, index, address, size);
             });
     },
 };
