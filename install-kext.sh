@@ -14,9 +14,11 @@ done
 # AMFIPass (lets MTLCompilerService load the Mod-signed WhateverXe compiler
 # adapter) only lists kpi.private without importing from it, but kmutil
 # refuses that dependency for the aux collection.
-if [ -d /tmp/AMFIPass.kext ]; then
+# Keep only our kexts in /Library/Extensions: kernelmanagerd rebuilds the aux
+# collection from everything there and pulled in WhateverGreen once.
+if [ -d kext/AMFIPass.kext ]; then
   rm -rf /Library/Extensions/AMFIPass.kext
-  cp -R /tmp/AMFIPass.kext /Library/Extensions/
+  cp -R kext/AMFIPass.kext /Library/Extensions/
   plutil -remove OSBundleLibraries.com\\.apple\\.kpi\\.private \
     /Library/Extensions/AMFIPass.kext/Contents/Info.plist
   chown -R root:wheel /Library/Extensions/AMFIPass.kext

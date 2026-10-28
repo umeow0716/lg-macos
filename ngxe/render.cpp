@@ -64,51 +64,8 @@ uint64_t wrapGPUInfo(void *accelerator) {
 //   0x7304 COMMON_SLICE_CHICKEN3 disable CPS-aware color pipe (Wa_1409142259)
 //   0x6604 FF_MODE2 GS224/TDS128 timers (Wa_1608008084)
 //   0xE4F4 ROW_CHICKEN2 disable EU early read (Wa_1606931601)
-//
-// It also programs pixel pipe hashing. Gen12 has three pixel pipes of two DSS
-// each; with this part's DSS mask 0xf the pipes have 2/2/0 subslices, and the
-// default hash keeps sending pixels to the empty third pipe. Like Mesa, use a
-// subslice hash table that alternates between pipes 0 and 1.
-const uint32_t ctxLRI[] {0, 0x11000005, 0x7304, 0x02000200, 0x6604, 0xE0040000, 0xE4F4, 0x40004000};
-
-constexpr uint32_t markerOffset = 0x800;
-volatile uint32_t *marker;
-
-bool serializeMarker(void *, void *, OSSerialize *serializer) {
-    auto number = OSNumber::withNumber(marker ? *marker : 0xFFFFFFFFU, 32);
-    if (!number) return false;
-    const bool ok = number->serialize(serializer);
-    number->release();
-    return ok;
-}
-
-size_t buildCtxBatch(uint32_t *b, uint64_t gpu) {
-    size_t n = 0;
-    for (auto v : ctxLRI) b[n++] = v;
-    // MI_STORE_DATA_IMM (GGTT): proves the batch ran.
-    b[n++] = 0x10400002;
-    b[n++] = static_cast<uint32_t>(gpu + markerOffset);
-    b[n++] = static_cast<uint32_t>((gpu + markerOffset) >> 32);
-    b[n++] = 0xC0FFEE;
-    // 3DSTATE_SUBSLICE_HASH_TABLE: slice 0 uses TABLE_0; 8x16 two-way and
-    // three-way tables from intel_compute_pixel_hash_table_3way(8, 16, 2, 2, 0).
-    b[n++] = 0x791F000C;
-    b[n++] = 2;
-    uint32_t *twoWay = b + n, *threeWay = b + n + 4;
-    for (unsigned i = 0; i < 12; i++) b[n + i] = 0;
-    for (unsigned e = 0; e < 128; e++) {
-        const uint32_t pipe = ((e / 16) + (e % 16)) % 2;
-        twoWay[e / 32] |= pipe << (e % 32);
-        threeWay[e / 16] |= pipe << (2 * (e % 16));
-    }
-    n += 12;
-    // 3DSTATE_3D_MODE: SubsliceHashingTableEnable (+mask)
-    b[n++] = 0x791E0000;
-    b[n++] = 0x00200020;
-    b[n++] = 0x05000000; // MI_BATCH_BUFFER_END
-    if (n & 1) b[n++] = 0;
-    return n;
-}
+const uint32_t ctxBatch[] {0, 0x11000005, 0x7304, 0x02000200, 0x6604, 0xE0040000, 0xE4F4, 0x40004000,
+    0x05000000};
 
 using Allocate = void *(*)(void *, size_t, unsigned, unsigned);
 using CPUAddress = uint8_t *(*)(void *);
@@ -117,6 +74,7 @@ Allocate sharedAllocate;
 CPUAddress sharedCPU;
 GPUAddress mappedGPU;
 mach_vm_address_t restoreCaller;
+mach_vm_address_t tglAddress;
 uint32_t ctxPointer;
 
 using ContextInit = bool (*)(void *, void *, const void *, uint8_t);
@@ -147,12 +105,7 @@ void prepareCtxBatch(void *owner) {
         return;
     }
     bzero(cpu, 4096);
-    buildCtxBatch(reinterpret_cast<uint32_t *>(cpu), gpu);
-    marker = reinterpret_cast<volatile uint32_t *>(cpu + markerOffset);
-    if (auto live = OSSerializer::forTarget(nullptr, serializeMarker)) {
-        IORegistryEntry::getRegistryRoot()->setProperty("NGXeContextBatchMarker", live);
-        live->release();
-    }
+    memcpy(cpu, ctxBatch, sizeof(ctxBatch));
     for (unsigned i = 0; i < 4096; i += 64) asm volatile("clflush (%0)" :: "r"(cpu + i) : "memory");
     asm volatile("mfence" ::: "memory");
     ctxPointer = static_cast<uint32_t>(gpu) | 5;
@@ -161,6 +114,9 @@ void prepareCtxBatch(void *owner) {
 }
 
 bool wrapContextInit(void *context, void *task, const void *params, uint8_t priority) {
+    const auto *pb = static_cast<const uint8_t *>(params);
+    SYSLOG("ngxe", "context init type=%u flags=0x%02x%02x caller=0x%llx", pb[0], pb[3], pb[2],
+        reinterpret_cast<uint64_t>(__builtin_return_address(0)) - tglAddress);
     auto owner = task ? *reinterpret_cast<void **>(static_cast<uint8_t *>(task) + 0x10) : nullptr;
     if (owner) prepareCtxBatch(owner);
     else SYSLOG("ngxe", "context init without owner task=%p", task);
@@ -283,6 +239,7 @@ bool XeRender::processKext(KernelPatcher &p, size_t index, mach_vm_address_t add
         sharedCPU = reinterpret_cast<CPUAddress>(address + 0x10B60);
         mappedGPU = reinterpret_cast<GPUAddress>(address + 0x13E7C);
         restoreCaller = address + 0x7C131;
+        tglAddress = address;
         KernelPatcher::RouteRequest routes[] {
             {ctxInit, wrapContextInit, orgContextInit},
             {ctxRestore, wrapContextRestore, orgContextRestore},
