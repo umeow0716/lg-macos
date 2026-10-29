@@ -1,6 +1,10 @@
-// Keep WindowServer's software compositor from rendering tiles in parallel
-// (see NootedGreen kern.ngwsblit): for each new WindowServer, ask the kernel
-// to raise SkyLight's in-flight blit counter.
+// Every display in this VM is software composited, and CoreAnimation's
+// software renderer asserts (CA::OGL::Context::push_surface) when a flattened
+// layer reuses the cached surface it is rendering into, as ScreenCaptureKit
+// capture does. For each new WindowServer, have the kernel (NootedGreen
+// kern.ngwsblit, which stores 0x00010000 at an address) set CoreAnimation
+// debug option 166, CA_DISABLE_FLATTEN_SURFACE_REUSE: byte 166 of
+// ca_debug_options, read at render time.
 #include <libproc.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -9,9 +13,9 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
-// Tahoe 25G229: unslid shared cache base and SkyLight's inFlightBlitOps.
+// Tahoe 25G229: unslid shared cache base and QuartzCore's ca_debug_options.
 #define CACHE_BASE        0x7ff800000000ULL
-#define IN_FLIGHT_BLIT_OPS 0x7ff843c02c94ULL
+#define CA_DEBUG_OPTIONS  0x7ff84383b870ULL
 
 static pid_t findWindowServer(void)
 {
@@ -34,7 +38,7 @@ int main(void)
     fprintf(stderr, "no shared region\n");
     return 1;
   }
-  const uint64_t address = IN_FLIGHT_BLIT_OPS - CACHE_BASE + start;
+  const uint64_t address = CA_DEBUG_OPTIONS + 164 - CACHE_BASE + start;
 
   pid_t done = 0;
   for (;;)
@@ -45,7 +49,7 @@ int main(void)
       uint64_t args[2] = { (uint64_t)ws, address };
       if (sysctlbyname("kern.ngwsblit", NULL, NULL, args, sizeof(args)) == 0)
       {
-        printf("WindowServer %d: serial blits\n", ws);
+        printf("WindowServer %d: flatten surface reuse off\n", ws);
         fflush(stdout);
         done = ws;
       }
