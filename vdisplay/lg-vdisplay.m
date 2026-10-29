@@ -16,7 +16,7 @@
 @property (nonatomic) unsigned int productID;
 @property (nonatomic) unsigned int vendorID;
 @property (nonatomic) unsigned int serialNum;
-@property (copy, nonatomic) void (^terminationHandler)(id, id);
+@property (copy, nonatomic) void (^terminationHandler)(void *, void *);
 @end
 
 @interface CGVirtualDisplayMode : NSObject
@@ -85,7 +85,7 @@ int main(int argc, char * argv[])
     desc.vendorID          = LG_VDISPLAY_VENDOR;
     desc.productID         = LG_VDISPLAY_PRODUCT;
     desc.serialNum         = 1;
-    desc.terminationHandler = ^(id a, id b)
+    desc.terminationHandler = ^(void * a, void * b)
     {
       NSLog(@"virtual display terminated");
       exit(1);
