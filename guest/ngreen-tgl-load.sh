@@ -10,4 +10,12 @@ done
 # Lilu arms its kext load hook shortly after the plugin itself starts; a load
 # before that skips the NootedGreen patches and leaves the accelerator idle.
 sleep 5
-exec /usr/bin/kmutil load --load-style start-only -b com.xxxxx.driver.AppleIntelTGLGraphics
+# Early in boot kernelmanagerd may not take requests yet (and kmutil still
+# exits 0), so retry until the accelerator shows up.
+for i in $(seq 30); do
+  /usr/bin/kmutil load --load-style start-only -b com.xxxxx.driver.AppleIntelTGLGraphics
+  /usr/bin/kmutil showloaded --list-only -b com.xxxxx.driver.AppleIntelTGLGraphics 2>/dev/null |
+    grep -q AppleIntelTGLGraphics && exit 0
+  sleep 3
+done
+exit 1
