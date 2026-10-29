@@ -8,6 +8,7 @@
 #include <libproc.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
 #include <sys/sysctl.h>
@@ -30,15 +31,15 @@ static pid_t findWindowServer(void)
   return 0;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+  // Byte offsets that receive the 0x00010000 store: option = offset + 2.
   uint64_t start = 0;
   if (syscall(SYS_shared_region_check_np, &start) || !start)
   {
     fprintf(stderr, "no shared region\n");
     return 1;
   }
-  const uint64_t address = CA_DEBUG_OPTIONS + 164 - CACHE_BASE + start;
 
   pid_t done = 0;
   for (;;)
@@ -46,13 +47,15 @@ int main(void)
     pid_t ws = findWindowServer();
     if (ws > 0 && ws != done)
     {
-      uint64_t args[2] = { (uint64_t)ws, address };
-      if (sysctlbyname("kern.ngwsblit", NULL, NULL, args, sizeof(args)) == 0)
+      for (int i = 1; i < argc; ++i)
       {
-        printf("WindowServer %d: flatten surface reuse off\n", ws);
-        fflush(stdout);
-        done = ws;
+        const uint64_t offset = strtoull(argv[i], NULL, 0);
+        uint64_t args[2] = { (uint64_t)ws, CA_DEBUG_OPTIONS + offset - CACHE_BASE + start };
+        if (sysctlbyname("kern.ngwsblit", NULL, NULL, args, sizeof(args)) == 0)
+          printf("WindowServer %d: CA debug option %llu on\n", ws, offset + 2);
       }
+      fflush(stdout);
+      done = ws;
     }
     sleep(1);
   }
