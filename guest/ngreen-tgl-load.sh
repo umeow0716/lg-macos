@@ -12,10 +12,22 @@ done
 sleep 5
 # Early in boot kernelmanagerd may not take requests yet (and kmutil still
 # exits 0), so retry until the accelerator shows up.
+loaded=
 for i in $(seq 30); do
-  /usr/bin/kmutil load --load-style start-only -b com.xxxxx.driver.AppleIntelTGLGraphics
   /usr/bin/kmutil showloaded --list-only -b com.xxxxx.driver.AppleIntelTGLGraphics 2>/dev/null |
-    grep -q AppleIntelTGLGraphics && exit 0
+    grep -q AppleIntelTGLGraphics && { loaded=1; break; }
+  /usr/bin/kmutil load --load-style start-only -b com.xxxxx.driver.AppleIntelTGLGraphics
   sleep 3
 done
-exit 1
+[ -n "$loaded" ] || exit 1
+
+# WindowServer picks its compositor once, at its start, and it starts before
+# the accelerator: restart it so it composites with Metal. loginwindow only
+# auto-logs in on its first run after boot, which it remembers in
+# didRunThisBoot; drop that so the restarted loginwindow logs in again.
+/usr/sbin/sysctl -n kern.bootargs | grep -q -- -ngnowsrestart && exit 0
+until /usr/sbin/ioreg -r -c IntelAccelerator -d 1 | grep -q IntelAccelerator; do sleep 1; done
+sleep 2
+rm -f /var/run/com.apple.loginwindow.didRunThisBoot
+/usr/bin/killall -9 WindowServer
+echo "restarted WindowServer for the Metal compositor"
