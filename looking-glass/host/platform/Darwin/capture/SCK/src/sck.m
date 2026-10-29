@@ -409,6 +409,18 @@ static CaptureResult sck_getFrame(
   CVPixelBufferLockBaseAddress(this->current, kCVPixelBufferLock_ReadOnly);
   framebuffer_write(frame, CVPixelBufferGetBaseAddress(this->current),
       this->dataHeight * this->pitch);
+  if (unlink("/tmp/lg-dump") == 0)
+  {
+    FILE * f = fopen("/tmp/lg-frame.raw", "wb");
+    if (f)
+    {
+      fwrite(CVPixelBufferGetBaseAddress(this->current), 1,
+          this->dataHeight * this->pitch, f);
+      fclose(f);
+    }
+    DEBUG_INFO("dumped frame %ux%u pitch %u", this->width, this->dataHeight,
+        this->pitch);
+  }
   CVPixelBufferUnlockBaseAddress(this->current, kCVPixelBufferLock_ReadOnly);
   return CAPTURE_RESULT_OK;
 }
