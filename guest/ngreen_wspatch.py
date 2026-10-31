@@ -51,26 +51,3 @@ if vendors and pred and useiop:
         print("ngpatch: IOPresentment on", e.Success())
 else:
     print("ngpatch: CoreDisplay IOPresentment symbols not found")
-
-# A display without a valid VBL period (the firmware framebuffer has no vblank
-# and reports 0 Hz modes) is paced at CoreDisplay's 33,333,333 ns fallback:
-# 30 Hz for the display link, so for every animation. Fall back to 144 Hz,
-# the Looking Glass target rate.
-vbl = cdsym("_ZL14MPGetVBLTimingPK16CGXDisplayDevicePyS2_")
-fallback = vbl + 0xa5 if vbl else 0
-if fallback and p.ReadMemory(fallback, 1, e) == b"\xb9":
-    p.WriteMemory(fallback + 1, (1000000000 // 144).to_bytes(4, "little"), e)
-    print("ngpatch: VBL fallback 144 Hz", e.Success())
-else:
-    print("ngpatch: VBL fallback not patched", hex(fallback))
-
-# With no vblank source the prior VBL is simply "now" when WindowServer asks,
-# i.e. its own 60 Hz update cadence, off the 144 Hz period grid; CVDisplayLink
-# then snaps to 120 Hz. Round it down onto the period grid instead.
-grid = vbl + 0xcd if vbl else 0
-if grid and p.ReadMemory(grid, 3, e) == bytes.fromhex("4889c1") and p.ReadMemory(vbl + 0xea, 1, e) == b"\x48":
-    # mov r8,rax; mov rcx,[r14]; xor edx,edx; div rcx; sub r8,rdx; mov [rbx],r8; jmp +0xea
-    p.WriteMemory(grid, bytes.fromhex("4989c0498b0e31d248f7f14929d04c8903eb0a"), e)
-    print("ngpatch: VBL grid", e.Success())
-else:
-    print("ngpatch: VBL grid not patched", hex(grid))
