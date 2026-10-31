@@ -23,6 +23,7 @@
 // display), so the guest renders a desktop of the requested size and refresh
 // rate even without a physical connector.
 
+#include <dlfcn.h>
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreMedia/CoreMedia.h>
@@ -547,11 +548,40 @@ static bool sendCursorShape(NSCursor * cursor, CapturePointer * pointer)
   return true;
 }
 
+// WindowServer publishes the cursor location and a seed that changes with the
+// cursor image in its shared scoreboard; reading those costs no IPC.
+// CGEventCreate and [NSCursor currentSystemCursor] are WindowServer round
+// trips, which stall while it is busy with mouse motion (the client's cursor
+// then froze for whole seconds), and the cursor object is new on every call,
+// so its image never compared equal and the shape was resent every poll.
+typedef int      (*SLSMainConnectionIDFn)(void);
+typedef CGError  (*SLSGetCurrentCursorLocationFn)(int cid, CGPoint * loc);
+typedef uint32_t (*SLSCurrentCursorSeedFn)(void);
+
 static int pointerThread(void * opaque)
 {
-  NSImage * lastImage = nil;
+  void * sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/"
+      "SkyLight", RTLD_LAZY);
+  SLSMainConnectionIDFn mainConnection = sl ?
+    (SLSMainConnectionIDFn)dlsym(sl, "SLSMainConnectionID") : NULL;
+  SLSGetCurrentCursorLocationFn cursorLocation = sl ?
+    (SLSGetCurrentCursorLocationFn)dlsym(sl, "SLSGetCurrentCursorLocation") :
+    NULL;
+  SLSCurrentCursorSeedFn cursorSeed = sl ?
+    (SLSCurrentCursorSeedFn)dlsym(sl, "SLSCurrentCursorSeed") : NULL;
+  if (!mainConnection || !cursorLocation || !cursorSeed)
+  {
+    DEBUG_ERROR("SkyLight cursor scoreboard functions not found");
+    return 0;
+  }
+  const int cid = mainConnection();
+
+  uint32_t lastSeed = 0;
+  NSPoint hotSpot = { 0 };
   int lastX = INT_MIN, lastY = INT_MIN;
   bool lastVisible = false;
+  CGRect bounds = CGRectNull;
+  uint64_t boundsTime = 0;
 
   while (!atomic_load(&this->stopped))
   {
@@ -559,26 +589,36 @@ static int pointerThread(void * opaque)
     {
       CapturePointer pointer = { 0 };
 
-      CGEventRef event = CGEventCreate(NULL);
-      const CGPoint loc = CGEventGetLocation(event);
-      CFRelease(event);
+      const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+      if (now - boundsTime > 1000000000ULL)
+      {
+        bounds     = CGDisplayBounds(this->displayID);
+        boundsTime = now;
+      }
 
-      const CGRect bounds = CGDisplayBounds(this->displayID);
+      CGPoint loc;
+      cursorLocation(cid, &loc);
       const int x = (int)(loc.x - bounds.origin.x);
       const int y = (int)(loc.y - bounds.origin.y);
       const bool visible = CGRectContainsPoint(bounds, loc);
 
-      NSCursor * cursor = [NSCursor currentSystemCursor];
-      if (cursor && cursor.image != lastImage &&
-          sendCursorShape(cursor, &pointer))
-        lastImage = cursor.image;
+      const uint32_t seed = cursorSeed();
+      if (seed != lastSeed)
+      {
+        NSCursor * cursor = [NSCursor currentSystemCursor];
+        if (cursor && sendCursorShape(cursor, &pointer))
+        {
+          hotSpot  = cursor.hotSpot;
+          lastSeed = seed;
+        }
+      }
 
       if (x != lastX || y != lastY || visible != lastVisible ||
           pointer.shapeUpdate)
       {
         pointer.positionUpdate = true;
-        pointer.x       = x - (int)(cursor ? cursor.hotSpot.x : 0);
-        pointer.y       = y - (int)(cursor ? cursor.hotSpot.y : 0);
+        pointer.x       = x - (int)hotSpot.x;
+        pointer.y       = y - (int)hotSpot.y;
         pointer.visible = visible;
         lastX = x;
         lastY = y;
