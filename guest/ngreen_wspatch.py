@@ -63,3 +63,14 @@ if fallback and p.ReadMemory(fallback, 1, e) == b"\xb9":
     print("ngpatch: VBL fallback 144 Hz", e.Success())
 else:
     print("ngpatch: VBL fallback not patched", hex(fallback))
+
+# With no vblank source the prior VBL is simply "now" when WindowServer asks,
+# i.e. its own 60 Hz update cadence, off the 144 Hz period grid; CVDisplayLink
+# then snaps to 120 Hz. Round it down onto the period grid instead.
+grid = vbl + 0xcd if vbl else 0
+if grid and p.ReadMemory(grid, 3, e) == bytes.fromhex("4889c1") and p.ReadMemory(vbl + 0xea, 1, e) == b"\x48":
+    # mov r8,rax; mov rcx,[r14]; xor edx,edx; div rcx; sub r8,rdx; mov [rbx],r8; jmp +0xea
+    p.WriteMemory(grid, bytes.fromhex("4989c0498b0e31d248f7f14929d04c8903eb0a"), e)
+    print("ngpatch: VBL grid", e.Success())
+else:
+    print("ngpatch: VBL grid not patched", hex(grid))
