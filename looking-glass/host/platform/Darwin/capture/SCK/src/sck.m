@@ -174,9 +174,9 @@ static void sck_initOptions(void)
     {
       .module         = "sck",
       .name           = "refresh",
-      .description    = "Maximum capture rate in frames per second",
+      .description    = "Maximum capture rate in frames per second (0 = display rate)",
       .type           = OPTION_TYPE_INT,
-      .value.x_int    = 144
+      .value.x_int    = 0
     },
     {0}
   };
@@ -279,7 +279,9 @@ static bool sck_init(void * ivshmemBase, unsigned * alignSize)
     SCStreamConfiguration * config = [[SCStreamConfiguration alloc] init];
     config.width                = this->width;
     config.height               = this->height;
-    config.minimumFrameInterval = CMTimeMake(1, refresh);
+    // 0 = no limit: frames come at the display's own (vblank) pace. A 1/144 s
+    // floor drops frames whose vblank lands a hair early (~128 of 144 fps).
+    config.minimumFrameInterval = refresh ? CMTimeMake(1, refresh) : kCMTimeZero;
     config.pixelFormat          = kCVPixelFormatType_32BGRA;
     config.showsCursor          = NO;
     config.queueDepth           = 4;
@@ -320,7 +322,7 @@ static bool sck_init(void * ivshmemBase, unsigned * alignSize)
     this->config = config;
     atomic_store(&this->streamAlive, false);
     atomic_store(&this->polling, false);
-    const uint64_t period = NSEC_PER_SEC / (refresh < 30 ? refresh : 30);
+    const uint64_t period = NSEC_PER_SEC / (refresh && refresh < 30 ? refresh : 30);
     this->pollTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
         this->queue);
     dispatch_source_set_timer(this->pollTimer,
