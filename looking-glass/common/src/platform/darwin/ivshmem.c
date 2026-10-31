@@ -98,8 +98,10 @@ bool ivshmemOpenDev(struct IVSHMEM * dev, const char * shmDev)
     return false;
   }
 
+  // The BAR is uncached by MTRR, so a copyback mapping ends up uncached too
+  // (~20 MB/s); write-combining takes frame copies to GB/s.
   kr = IOConnectMapMemory64(info.connect, 0, mach_task_self(), &info.address,
-      &info.size, kIOMapAnywhere | kIOMapCopybackCache);
+      &info.size, kIOMapAnywhere | kIOMapWriteCombineCache);
   if (kr != KERN_SUCCESS)
   {
     DEBUG_ERROR("IOConnectMapMemory64 failed: 0x%x", kr);
