@@ -51,3 +51,14 @@ if vendors and pred and useiop:
         print("ngpatch: IOPresentment on", e.Success())
 else:
     print("ngpatch: CoreDisplay IOPresentment symbols not found")
+
+# A display without a valid VBL period (the firmware framebuffer has no vblank
+# and reports 0 Hz modes) is paced at CoreDisplay's 33,333,333 ns fallback:
+# 30 Hz for the display link, so for every animation. Fall back to 60 Hz.
+vbl = cdsym("_ZL14MPGetVBLTimingPK16CGXDisplayDevicePyS2_")
+fallback = vbl + 0xa5 if vbl else 0
+if fallback and p.ReadMemory(fallback, 5, e) == bytes.fromhex("b955a0fc01"):
+    p.WriteMemory(fallback + 1, (16666667).to_bytes(4, "little"), e)
+    print("ngpatch: VBL fallback 60 Hz", e.Success())
+else:
+    print("ngpatch: VBL fallback not patched", hex(fallback))
