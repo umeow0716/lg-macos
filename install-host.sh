@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install looking-glass-host and lg-vdisplay as per-login LaunchAgents with
+# Install looking-glass-host (and, with LG_VDISPLAY=1, lg-vdisplay) as per-login LaunchAgents with
 # screen recording permission (run as root).
 set -eu
 cd "$(dirname "$0")"
@@ -61,7 +61,16 @@ PLIST
   chmod 644 "/Library/LaunchAgents/$label.plist"
 }
 
-writeAgent io.looking-glass.vdisplay "$vdisplay" 1920 1080 144
+# The host captures the main display by default: the pointer (QEMU's absolute
+# tablet) lives there, so on a secondary virtual display the client shows no
+# cursor and input lands on a screen it does not show. LG_VDISPLAY=1 restores
+# the separate virtual display. Its plist is only removed here, never booted
+# out: removing a display under the CPU compositor crashes WindowServer.
+if [ "${LG_VDISPLAY:-0}" = 1 ]; then
+  writeAgent io.looking-glass.vdisplay "$vdisplay" 1920 1080 144
+else
+  rm -f /Library/LaunchAgents/io.looking-glass.vdisplay.plist
+fi
 writeAgent io.looking-glass.host "$bin"
 
 # (re)start the host in the logged-in user's session, if any. The virtual
@@ -70,7 +79,7 @@ writeAgent io.looking-glass.host "$bin"
 user=$(stat -f %Su /dev/console)
 if [ "$user" != root ]; then
   uid=$(id -u "$user")
-  launchctl print "gui/$uid/io.looking-glass.vdisplay" >/dev/null 2>&1 ||
+  [ "${LG_VDISPLAY:-0}" = 1 ] && ! launchctl print "gui/$uid/io.looking-glass.vdisplay" >/dev/null 2>&1 &&
     launchctl bootstrap "gui/$uid" /Library/LaunchAgents/io.looking-glass.vdisplay.plist
   launchctl bootout "gui/$uid/io.looking-glass.host" 2>/dev/null || true
   launchctl bootstrap "gui/$uid" /Library/LaunchAgents/io.looking-glass.host.plist
