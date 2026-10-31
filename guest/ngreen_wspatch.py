@@ -28,3 +28,26 @@ for site in sites:
     je = base + at + len(pattern) - 2
     n = p.WriteMemory(je, bytes.fromhex("660f1f440000"), e)
     print("ngpatch: patched", hex(je), n, e.Success())
+
+# CoreDisplay gives a display IOSurface-backed (GPU-composited) surfaces only
+# with IOPresentment, which it enables when every IOFramebuffer's class names
+# a known GPU vendor. Here the only framebuffers are IONDRVFramebuffer (boot
+# and virtio), so the vendor set is empty, IOPresentment stays off and
+# WindowServer composites every display, the capture target included, in
+# software (6 cores for ~1 frame/s). Report the Intel iGPU and turn it on;
+# CoreDisplay checks on each surface request, so live displays switch over.
+cd = target.FindModule(lldb.SBFileSpec("CoreDisplay"))
+def cdsym(name):
+    syms = cd.FindSymbols(name)
+    return syms.GetContextAtIndex(0).GetSymbol().GetStartAddress().GetLoadAddress(target) if syms.GetSize() == 1 else 0
+vendors = cdsym("_ZZ19GetSystemGPUVendorsE10gpuVendors")
+pred = cdsym("_ZZ19GetSystemGPUVendorsE4pred")
+useiop = cdsym("_ZN11CoreDisplayL6useIOPE")
+if vendors and pred and useiop:
+    if p.ReadUnsignedFromMemory(vendors, 4, e) == 0:
+        p.WriteMemory(vendors, (2).to_bytes(4, "little"), e)   # kGPUVendorIntel
+        p.WriteMemory(pred, (2**64 - 1).to_bytes(8, "little"), e)  # dispatch_once done
+        p.WriteMemory(useiop, b"\x01", e)
+        print("ngpatch: IOPresentment on", e.Success())
+else:
+    print("ngpatch: CoreDisplay IOPresentment symbols not found")

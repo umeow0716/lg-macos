@@ -1,10 +1,10 @@
 #!/bin/sh
-# Every display in this VM is composited by CoreAnimation's software
-# renderer, which aborts WindowServer in CA::OGL::Context::push_surface when
-# a flattened layer's surface is already the current target (nested
-# flattening; ScreenCaptureKit capture and display changes hit it). Tahoe
-# refuses code changes through Lilu, so patch each new WindowServer through
-# the debugger (needs csr-active-config with task_for_pid allowed).
+# Patch each new WindowServer through the debugger (Tahoe refuses code
+# changes through Lilu; needs csr-active-config with task_for_pid allowed):
+# CoreAnimation's software renderer aborts in CA::OGL::Context::push_surface
+# when a flattened layer's surface is already the current target, and
+# CoreDisplay keeps IOPresentment (GPU-composited displays) off because no
+# framebuffer names a GPU vendor. See ngreen_wspatch.py.
 done=
 while :; do
   ws=$(/usr/bin/pgrep -x WindowServer)

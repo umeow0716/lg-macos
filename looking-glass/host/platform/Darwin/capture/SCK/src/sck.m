@@ -71,9 +71,30 @@ struct sck
   unsigned formatVer;
 
   LGThread * pointerThread;
+
+  // On a software-composited display (QEMU's virtio display) the stream
+  // delivers nothing at all; poll with screenshots until it does.
+  SCContentFilter       * filter;
+  SCStreamConfiguration * config;
+  dispatch_source_t       pollTimer;
+  _Atomic(bool)           streamAlive;
+  _Atomic(bool)           polling;
 };
 
+
 static struct sck * this = NULL;
+
+static void setLatest(CVPixelBufferRef buffer)
+{
+  CVPixelBufferRetain(buffer);
+  [this->lock lock];
+  if (this->latest)
+    CVPixelBufferRelease(this->latest);
+  this->latest = buffer;
+  [this->lock unlock];
+
+  lgSignalEvent(this->frameEvent);
+}
 
 @implementation LGStreamOutput
 
@@ -91,6 +112,28 @@ static struct sck * this = NULL;
   NSDictionary * info = (__bridge NSDictionary *)
     CFArrayGetValueAtIndex(attachments, 0);
   NSNumber * status = info[SCStreamFrameInfoStatus];
+
+  // any callback, idle included, means the stream works
+  atomic_store(&this->streamAlive, true);
+
+  // frame delivery statistics, every minute
+  static unsigned counts[8];
+  static uint64_t statsStart;
+  const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  if (!statsStart)
+    statsStart = now;
+  counts[status ? (status.integerValue & 7) : 7]++;
+  if (now - statsStart >= 60000000000ULL)
+  {
+    DEBUG_INFO("SCK frames/min complete=%u idle=%u blank=%u suspended=%u "
+        "started=%u stopped=%u none=%u", counts[SCFrameStatusComplete],
+        counts[SCFrameStatusIdle], counts[SCFrameStatusBlank],
+        counts[SCFrameStatusSuspended], counts[SCFrameStatusStarted],
+        counts[SCFrameStatusStopped], counts[7]);
+    memset(counts, 0, sizeof(counts));
+    statsStart = now;
+  }
+
   if (!status || status.integerValue != SCFrameStatusComplete)
     return;
 
@@ -98,14 +141,7 @@ static struct sck * this = NULL;
   if (!buffer)
     return;
 
-  CVPixelBufferRetain(buffer);
-  [this->lock lock];
-  if (this->latest)
-    CVPixelBufferRelease(this->latest);
-  this->latest = buffer;
-  [this->lock unlock];
-
-  lgSignalEvent(this->frameEvent);
+  setLatest(buffer);
 }
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error
@@ -272,6 +308,32 @@ static bool sck_init(void * ivshmemBase, unsigned * alignSize)
     if (!started)
       return false;
 
+    this->filter = filter;
+    this->config = config;
+    atomic_store(&this->streamAlive, false);
+    atomic_store(&this->polling, false);
+    const uint64_t period = NSEC_PER_SEC / (refresh < 30 ? refresh : 30);
+    this->pollTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+        this->queue);
+    dispatch_source_set_timer(this->pollTimer,
+        dispatch_time(DISPATCH_TIME_NOW, period), period, period / 4);
+    dispatch_source_set_event_handler(this->pollTimer, ^{
+        if (atomic_load(&this->streamAlive) ||
+            atomic_exchange(&this->polling, true))
+          return;
+        [SCScreenshotManager captureSampleBufferWithFilter:this->filter
+          configuration:this->config
+          completionHandler:^(CMSampleBufferRef sample, NSError * error)
+          {
+            CVPixelBufferRef buffer = sample && !error ?
+              CMSampleBufferGetImageBuffer(sample) : NULL;
+            if (buffer && !atomic_load(&this->stopped))
+              setLatest(buffer);
+            atomic_store(&this->polling, false);
+          }];
+      });
+    dispatch_resume(this->pollTimer);
+
     ++this->formatVer;
     DEBUG_INFO("Capture Size     : %u x %u", this->width, this->height);
   }
@@ -294,6 +356,14 @@ static void sck_stop(void)
 
 static bool sck_deinit(void)
 {
+  if (this->pollTimer)
+  {
+    dispatch_source_cancel(this->pollTimer);
+    this->pollTimer = nil;
+  }
+  this->filter = nil;
+  this->config = nil;
+
   if (this->stream)
   {
     LGEvent * done = lgCreateEvent(false, 0);
