@@ -116,22 +116,29 @@ static void setLatest(CVPixelBufferRef buffer)
   // any callback, idle included, means the stream works
   atomic_store(&this->streamAlive, true);
 
-  // frame delivery statistics, every minute
+  // frame delivery statistics every 5 s, with the longest gap between
+  // complete frames: stalls show up as a large gap
   static unsigned counts[8];
-  static uint64_t statsStart;
+  static uint64_t statsStart, lastComplete, maxGap;
   const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
   if (!statsStart)
     statsStart = now;
   counts[status ? (status.integerValue & 7) : 7]++;
-  if (now - statsStart >= 60000000000ULL)
+  if (status && status.integerValue == SCFrameStatusComplete)
   {
-    DEBUG_INFO("SCK frames/min complete=%u idle=%u blank=%u suspended=%u "
-        "started=%u stopped=%u none=%u", counts[SCFrameStatusComplete],
-        counts[SCFrameStatusIdle], counts[SCFrameStatusBlank],
-        counts[SCFrameStatusSuspended], counts[SCFrameStatusStarted],
-        counts[SCFrameStatusStopped], counts[7]);
+    if (lastComplete && now - lastComplete > maxGap)
+      maxGap = now - lastComplete;
+    lastComplete = now;
+  }
+  if (now - statsStart >= 5000000000ULL)
+  {
+    DEBUG_INFO("SCK 5s: complete=%u (%.1f fps) idle=%u max gap %llu ms",
+        counts[SCFrameStatusComplete],
+        counts[SCFrameStatusComplete] * 1e9 / (now - statsStart),
+        counts[SCFrameStatusIdle], maxGap / 1000000);
     memset(counts, 0, sizeof(counts));
     statsStart = now;
+    maxGap = 0;
   }
 
   if (!status || status.integerValue != SCFrameStatusComplete)
