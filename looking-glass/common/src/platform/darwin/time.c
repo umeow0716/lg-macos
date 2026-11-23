@@ -158,6 +158,15 @@ err_thread:
   return false;
 }
 
+void lgTimerSetInterval(LGTimer * timer, unsigned int intervalMS)
+{
+  if (timer->interval == intervalMS)
+    return;
+  timer->interval = intervalMS;
+  timer->next     = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) +
+    (uint64_t)intervalMS * 1000000ULL;
+}
+
 void lgTimerDestroy(LGTimer * timer)
 {
   if (!l_ts.thread)

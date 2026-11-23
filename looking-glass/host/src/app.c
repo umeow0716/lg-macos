@@ -224,6 +224,14 @@ static bool lgmpTimer(void * opaque)
     lgmpHostAckData(app.pointerQueue);
   }
 
+#ifdef __APPLE__
+  // Without a client there are no queues to trim, only the heartbeat, which
+  // LGMP refreshes every 250 ms: run at that pace until a client subscribes.
+  lgTimerSetInterval(app.lgmpTimer,
+      lgmpHostQueueHasSubs(app.frameQueue) ||
+      lgmpHostQueueHasSubs(app.pointerQueue) ? 10 : 250);
+#endif
+
   return true;
 }
 

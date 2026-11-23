@@ -141,3 +141,8 @@ bool lgCreateTimer(const unsigned int intervalMS, LGTimerFn fn,
     void * udata, LGTimer ** result);
 
 void lgTimerDestroy(LGTimer * timer);
+
+#ifdef __APPLE__
+// Change a timer's period; callable from its own callback.
+void lgTimerSetInterval(LGTimer * timer, unsigned int intervalMS);
+#endif
