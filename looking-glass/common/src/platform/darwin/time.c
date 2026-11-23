@@ -39,42 +39,49 @@ struct LGTimerState
 struct LGTimer
 {
   unsigned int   interval;
-  unsigned int   count;
+  uint64_t       next;     // CLOCK_UPTIME_RAW ns of the next call
   LGTimerFn      fn;
   void         * udata;
 };
 
 static struct LGTimerState l_ts = { 0 };
 
+// Sleep until the earliest timer is due instead of ticking every millisecond:
+// the host's only timer runs every 10 ms, and a 1 ms tick woke the guest CPU
+// a thousand times a second for nothing. New timers wait at most 10 ms.
 static int timerFn(void * fn)
 {
   struct LGTimer * timer;
-  struct timespec time;
-
-  clock_gettime(CLOCK_MONOTONIC, &time);
 
   while(l_ts.running)
   {
+    uint64_t now  = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t wake = now + 10000000ULL;
     ll_lock(l_ts.timers);
     ll_forEachNL(l_ts.timers, item, timer)
     {
-      if (timer->count++ == timer->interval)
+      if (now >= timer->next)
       {
-        timer->count = 0;
+        const uint64_t period = (uint64_t)timer->interval * 1000000ULL;
+        timer->next += period;
+        if (timer->next <= now)
+          timer->next = now + period;
         if (!timer->fn(timer->udata))
+        {
           ll_removeNL(l_ts.timers, item);
+          continue;
+        }
       }
+      if (timer->next < wake)
+        wake = timer->next;
     }
     ll_unlock(l_ts.timers);
 
-    tsAdd(&time, 1000000);
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    int64_t ns = (int64_t)(time.tv_sec - now.tv_sec) * 1000000000LL +
-      (time.tv_nsec - now.tv_nsec);
-    if (ns > 0)
+    now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (wake > now)
     {
-      struct timespec rel = { ns / 1000000000LL, ns % 1000000000LL };
+      struct timespec rel = { (wake - now) / 1000000000ULL,
+        (wake - now) % 1000000000ULL };
       while(nanosleep(&rel, &rel) != 0) {}
     }
   }
@@ -131,7 +138,8 @@ bool lgCreateTimer(const unsigned int intervalMS, LGTimerFn fn,
   }
 
   timer->interval = intervalMS;
-  timer->count    = 0;
+  timer->next     = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) +
+    (uint64_t)intervalMS * 1000000ULL;
   timer->fn       = fn;
   timer->udata    = udata;
 

@@ -30,6 +30,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
+#include <IOKit/IOKitLib.h>
 
 #include "interface/capture.h"
 #include "interface/platform.h"
@@ -236,6 +237,13 @@ static void sck_initOptions(void)
       .description    = "Maximum capture rate in frames per second (0 = display rate)",
       .type           = OPTION_TYPE_INT,
       .value.x_int    = 0
+    },
+    {
+      .module         = "sck",
+      .name           = "kernelCursor",
+      .description    = "Take the cursor from NootedGreen's NGCursor service when present",
+      .type           = OPTION_TYPE_BOOL,
+      .value.x_bool   = true
     },
     {
       .module         = "sck",
@@ -786,8 +794,117 @@ typedef int      (*SLSMainConnectionIDFn)(void);
 typedef CGError  (*SLSGetCurrentCursorLocationFn)(int cid, CGPoint * loc);
 typedef uint32_t (*SLSCurrentCursorSeedFn)(void);
 
+// NootedGreen's NGCursor service: the hardware cursor WindowServer drives,
+// handed over like Windows hands it to an indirect display driver. Must match
+// NGCursorShared in NootedGreen's kern_ndrv_refresh.cpp.
+struct NGCursorShared
+{
+  volatile uint32_t seq; // odd while the kernel writes
+  int32_t  x, y;         // top-left of the image
+  uint32_t visible;
+  uint32_t shapeSerial;
+  uint32_t width, height, hotX, hotY;
+  uint32_t pixels[256 * 256];
+};
+
+// Returns false when the service is missing (the polling loop takes over).
+static bool kernelCursorLoop(void)
+{
+  io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault,
+      IOServiceMatching("NGCursor"));
+  if (!service)
+    return false;
+  io_connect_t conn = 0;
+  const kern_return_t kr = IOServiceOpen(service, mach_task_self(), 0, &conn);
+  IOObjectRelease(service);
+  if (kr != KERN_SUCCESS)
+    return false;
+  mach_vm_address_t addr = 0;
+  mach_vm_size_t    size = 0;
+  if (IOConnectMapMemory64(conn, 0, mach_task_self(), &addr, &size,
+        kIOMapAnywhere) != KERN_SUCCESS || size < sizeof(struct NGCursorShared))
+  {
+    IOServiceClose(conn);
+    return false;
+  }
+  const volatile struct NGCursorShared * shared = (const void *)addr;
+  DEBUG_INFO("Cursor           : NGCursor (event driven)");
+
+  uint32_t seen = 0, lastShape = 0;
+  bool haveShape = false;
+  int lastX = INT_MIN, lastY = INT_MIN;
+  bool lastVisible = false;
+  while (!atomic_load(&this->stopped))
+  {
+    uint64_t in[2] = { seen, 100 }, out = 0;
+    uint32_t outCount = 1;
+    if (IOConnectCallScalarMethod(conn, 0, in, 2, &out, &outCount) != KERN_SUCCESS)
+      break;
+
+    CapturePointer pointer = { 0 };
+    struct NGCursorShared now;
+    void   * data = NULL;
+    uint32_t dataSize = 0;
+    for (;;)
+    {
+      const uint32_t seq = shared->seq;
+      if (seq & 1)
+        continue;
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      memcpy(&now, (const void *)shared, offsetof(struct NGCursorShared, pixels));
+      pointer.shapeUpdate = false;
+      if (now.width && (!haveShape || now.shapeSerial != lastShape) &&
+          now.width <= 256 && now.height <= 256 &&
+          (data || this->getPointerBufferFn(&data, &dataSize)) &&
+          now.width * now.height * 4 <= dataSize)
+      {
+        memcpy(data, (const void *)shared->pixels, now.width * now.height * 4);
+        pointer.shapeUpdate = true;
+      }
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      if (shared->seq == seq)
+      {
+        seen = seq;
+        break;
+      }
+    }
+
+    if (pointer.shapeUpdate)
+    {
+      pointer.format = CAPTURE_FMT_COLOR;
+      pointer.hx     = now.hotX;
+      pointer.hy     = now.hotY;
+      pointer.width  = now.width;
+      pointer.height = now.height;
+      pointer.pitch  = now.width * 4;
+      lastShape      = now.shapeSerial;
+      haveShape      = true;
+    }
+    if (now.x != lastX || now.y != lastY || (bool)now.visible != lastVisible ||
+        pointer.shapeUpdate)
+    {
+      pointer.positionUpdate = true;
+      pointer.x       = now.x;
+      pointer.y       = now.y;
+      pointer.visible = now.visible;
+      lastX = now.x;
+      lastY = now.y;
+      lastVisible = now.visible;
+    }
+    if (pointer.positionUpdate || pointer.shapeUpdate)
+      this->postPointerBufferFn(&pointer);
+  }
+
+  IOConnectUnmapMemory64(conn, 0, mach_task_self(), addr);
+  IOServiceClose(conn);
+  return true;
+}
+
 static int pointerThread(void * opaque)
 {
+  if (option_get_bool("sck", "kernelCursor") && kernelCursorLoop())
+    return 0;
+
   void * sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/"
       "SkyLight", RTLD_LAZY);
   SLSMainConnectionIDFn mainConnection = sl ?
@@ -810,6 +927,8 @@ static int pointerThread(void * opaque)
   bool lastVisible = false;
   CGRect bounds = CGRectNull;
   uint64_t boundsTime = 0;
+  int lastPolledX = INT_MIN, lastPolledY = INT_MIN;
+  uint64_t lastMove = 0;
 
   while (!atomic_load(&this->stopped))
   {
@@ -857,7 +976,13 @@ static int pointerThread(void * opaque)
         this->postPointerBufferFn(&pointer);
     }
 
-    usleep(1000);
+    // poll at 1 kHz while the cursor moves, at 50 Hz once it has rested
+    if (lastX != lastPolledX || lastY != lastPolledY)
+      lastMove = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    lastPolledX = lastX;
+    lastPolledY = lastY;
+    usleep(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - lastMove < 500000000ULL ?
+        1000 : 20000);
   }
 
   return 0;
