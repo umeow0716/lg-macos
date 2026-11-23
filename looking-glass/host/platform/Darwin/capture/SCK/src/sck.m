@@ -39,6 +39,13 @@
 #include "common/thread.h"
 #include "common/time.h"
 #include "common/util.h"
+#include "common/framebuffer.h"
+
+// from common/rects.h, whose common/types.h clashes with MacTypes' Point/Rect
+bool rectsBufferToFramebuffer(const KVMFRFrameDamageRect * rects, int count,
+  int bpp, KVMFRFrameBuffer * frame, int dstPitch, int height,
+  const uint8_t * src, int srcPitch);
+int rectsMergeOverlapping(KVMFRFrameDamageRect * rects, int count);
 
 #include <stdatomic.h>
 #include <string.h>
@@ -47,6 +54,8 @@
 // Must match lg-vdisplay
 #define LG_VDISPLAY_VENDOR  0x4c47
 #define LG_VDISPLAY_PRODUCT 0x0001
+
+#define SCK_MAX_DIRTY_RECTS 256
 
 @interface LGStreamOutput : NSObject <SCStreamOutput, SCStreamDelegate>
 @end
@@ -75,6 +84,14 @@ struct sck
 
   LGThread * pointerThread;
 
+  // Damage, as the Windows D12 backend tracks it: SCK's dirty rects of the
+  // pending frame (accumulated over frames replaced before capture), of the
+  // frame being copied, and of the frame copied before it. full = whole frame.
+  KVMFRFrameDamageRect latestRects[SCK_MAX_DIRTY_RECTS], currentRects[SCK_MAX_DIRTY_RECTS],
+                       priorRects[SCK_MAX_DIRTY_RECTS];
+  unsigned latestCount, currentCount, priorCount;
+  bool     latestFull, currentFull, priorFull;
+
   // On a software-composited display (QEMU's virtio display) the stream
   // delivers nothing at all; poll with screenshots until it does.
   SCContentFilter       * filter;
@@ -97,13 +114,42 @@ struct sck
 
 static struct sck * this = NULL;
 
-static void setLatest(CVPixelBufferRef buffer)
+// rects == NULL: the whole frame changed (or SCK said nothing)
+static void setLatest(CVPixelBufferRef buffer, NSArray * rects)
 {
   CVPixelBufferRetain(buffer);
+  const int width  = (int)CVPixelBufferGetWidth (buffer);
+  const int height = (int)CVPixelBufferGetHeight(buffer);
   [this->lock lock];
   if (this->latest)
     CVPixelBufferRelease(this->latest);
+  else
+  {
+    // the previous frame was captured: start a new damage list
+    this->latestCount = 0;
+    this->latestFull  = false;
+  }
   this->latest = buffer;
+  if (!rects || rects.count == 0 ||
+      this->latestCount + rects.count > SCK_MAX_DIRTY_RECTS)
+    this->latestFull = true;
+  else if (!this->latestFull)
+    for (NSDictionary * dict in rects)
+    {
+      CGRect r;
+      if (![dict isKindOfClass:[NSDictionary class]] ||
+          !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)dict, &r))
+      {
+        this->latestFull = true;
+        break;
+      }
+      r = CGRectIntersection(CGRectIntegral(r), CGRectMake(0, 0, width, height));
+      if (CGRectIsEmpty(r))
+        continue;
+      this->latestRects[this->latestCount++] = (KVMFRFrameDamageRect){
+        .x = (uint32_t)r.origin.x, .y = (uint32_t)r.origin.y,
+        .width = (uint32_t)r.size.width, .height = (uint32_t)r.size.height };
+    }
   [this->lock unlock];
 
   lgSignalEvent(this->frameEvent);
@@ -161,7 +207,8 @@ static void setLatest(CVPixelBufferRef buffer)
   if (!buffer)
     return;
 
-  setLatest(buffer);
+  NSArray * dirty = info[SCStreamFrameInfoDirtyRects];
+  setLatest(buffer, [dirty isKindOfClass:[NSArray class]] ? dirty : nil);
 }
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error
@@ -357,7 +404,7 @@ static bool sck_init(void * ivshmemBase, unsigned * alignSize)
             CVPixelBufferRef buffer = sample && !error ?
               CMSampleBufferGetImageBuffer(sample) : NULL;
             if (buffer && !atomic_load(&this->stopped))
-              setLatest(buffer);
+              setLatest(buffer, nil);
             atomic_store(&this->polling, false);
           }];
       });
@@ -422,7 +469,9 @@ static bool gpuCopyTest(id<MTLBuffer> buffer)
   return ok;
 }
 
-static bool gpuCopyFrame(KVMFRFrameBuffer * frame, size_t maxFrameSize)
+// rects/count: the regions to copy (count 0 = the whole frame)
+static bool gpuCopyFrame(KVMFRFrameBuffer * frame, size_t maxFrameSize,
+    const KVMFRFrameDamageRect * rects, int count)
 {
   id<MTLBuffer> buffer = gpuFrameBuffer(frame, maxFrameSize);
   if (!buffer)
@@ -445,12 +494,23 @@ static bool gpuCopyFrame(KVMFRFrameBuffer * frame, size_t maxFrameSize)
 
   id<MTLCommandBuffer> cmd = [this->commandQueue commandBuffer];
   id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
-  [blit copyFromTexture:CVMetalTextureGetTexture(texture)
-    sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-    sourceSize:MTLSizeMake(this->width, this->dataHeight, 1)
-    toBuffer:buffer destinationOffset:0
-    destinationBytesPerRow:this->pitch
-    destinationBytesPerImage:(NSUInteger)this->pitch * this->dataHeight];
+  const KVMFRFrameDamageRect whole =
+    { .x = 0, .y = 0, .width = this->width, .height = this->dataHeight };
+  if (!count)
+    rects = &whole, count = 1;
+  for (const KVMFRFrameDamageRect * r = rects; r < rects + count; ++r)
+  {
+    if (r->y >= this->dataHeight)
+      continue;
+    const unsigned height = min(r->height, this->dataHeight - r->y);
+    [blit copyFromTexture:CVMetalTextureGetTexture(texture)
+      sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(r->x, r->y, 0)
+      sourceSize:MTLSizeMake(r->width, height, 1)
+      toBuffer:buffer
+      destinationOffset:(NSUInteger)r->y * this->pitch + r->x * 4
+      destinationBytesPerRow:this->pitch
+      destinationBytesPerImage:(NSUInteger)this->pitch * height];
+  }
   [blit endEncoding];
   [cmd commit];
   [cmd waitUntilCompleted];
@@ -544,6 +604,13 @@ static CaptureResult sck_capture(
   [this->lock lock];
   CVPixelBufferRef buffer = this->latest;
   this->latest = NULL;
+  if (buffer)
+  {
+    this->currentFull  = this->latestFull;
+    this->currentCount = this->latestFull ? 0 : this->latestCount;
+    memcpy(this->currentRects, this->latestRects,
+        this->currentCount * sizeof(*this->currentRects));
+  }
   [this->lock unlock];
 
   if (!buffer)
@@ -591,6 +658,17 @@ static CaptureResult sck_waitFrame(
   frame->format           = CAPTURE_FMT_BGRA;
   frame->rotation         = CAPTURE_ROT_0;
   frame->damageRectsCount = 0;
+  if (!this->currentFull)
+  {
+    KVMFRFrameDamageRect rects[SCK_MAX_DIRTY_RECTS];
+    memcpy(rects, this->currentRects, this->currentCount * sizeof(*rects));
+    const int count = rectsMergeOverlapping(rects, (int)this->currentCount);
+    if (count > 0 && count <= KVMFR_MAX_DAMAGE_RECTS)
+    {
+      frame->damageRectsCount = count;
+      memcpy(frame->damageRects, rects, count * sizeof(*rects));
+    }
+  }
   return CAPTURE_RESULT_OK;
 }
 
@@ -603,19 +681,40 @@ static CaptureResult sck_getFrame(
   if (!this->current)
     return CAPTURE_RESULT_REINIT;
 
-  if (this->gpuCopy && access("/tmp/lg-dump", F_OK) != 0)
+  // As D12: copy this frame's damage plus the prior frame's (the frame in
+  // memory must stay consistent for the client's redraws); a fully damaged
+  // frame on either side means a full copy.
+  const bool dump = access("/tmp/lg-dump", F_OK) == 0;
+  KVMFRFrameDamageRect rects[SCK_MAX_DIRTY_RECTS * 2];
+  int count = 0;
+  if (!dump && !this->currentFull && !this->priorFull && this->currentCount)
+  {
+    memcpy(rects, this->priorRects, this->priorCount * sizeof(*rects));
+    memcpy(rects + this->priorCount, this->currentRects,
+        this->currentCount * sizeof(*rects));
+    count = rectsMergeOverlapping(rects, (int)(this->priorCount + this->currentCount));
+  }
+  this->priorFull  = this->currentFull || !this->currentCount;
+  this->priorCount = this->priorFull ? 0 : this->currentCount;
+  memcpy(this->priorRects, this->currentRects, this->priorCount * sizeof(*rects));
+
+  if (this->gpuCopy && !dump)
   {
     @autoreleasepool
     {
-      if (gpuCopyFrame(frame, maxFrameSize))
+      if (gpuCopyFrame(frame, maxFrameSize, rects, count))
         return CAPTURE_RESULT_OK;
     }
     this->gpuCopy = false;
   }
 
+  const size_t size = (size_t)this->dataHeight * this->pitch;
   CVPixelBufferLockBaseAddress(this->current, kCVPixelBufferLock_ReadOnly);
-  framebuffer_write(frame, CVPixelBufferGetBaseAddress(this->current),
-      this->dataHeight * this->pitch);
+  if (count <= 0 || !rectsBufferToFramebuffer(rects, count, 4, frame,
+        (int)this->pitch, (int)this->dataHeight,
+        CVPixelBufferGetBaseAddress(this->current), (int)this->pitch))
+    framebuffer_write(frame, CVPixelBufferGetBaseAddress(this->current), size);
+  framebuffer_set_write_ptr(frame, size);
   if (unlink("/tmp/lg-dump") == 0)
   {
     FILE * f = fopen("/tmp/lg-frame.raw", "wb");
