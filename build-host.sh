@@ -38,7 +38,7 @@ CFLAGS="-arch x86_64 -O3 -g -DNDEBUG -std=gnu11 -mmacosx-version-min=14.0 \
 
 SOURCES="
   $OUT/version.c $OUT/capture.c
-  $LG/host/src/app.c $LG/host/src/downsample_parser.c
+  $LG/host/src/app.c $LG/host/src/downsample_parser.c $LG/host/src/input.c
   $LG/host/platform/Darwin/src/platform.c
   $LG/repos/LGMP/lgmp/src/host.c $LG/repos/LGMP/lgmp/src/client.c
   $LG/repos/LGMP/lgmp/src/status.c $LG/repos/LGMP/lgmp/src/spmc.c
@@ -60,8 +60,10 @@ for src in $SOURCES; do
 done
 clang $CFLAGS -fobjc-arc -c "$LG/host/platform/Darwin/capture/SCK/src/sck.m" \
   -o "$OUT/obj/sck.o" &
+clang $CFLAGS -fobjc-arc -c "$LG/host/platform/Darwin/src/hidinput.m" \
+  -o "$OUT/obj/hidinput.o" &
 wait
-OBJS="$OBJS $OUT/obj/sck.o"
+OBJS="$OBJS $OUT/obj/sck.o $OUT/obj/hidinput.o"
 
 clang -arch x86_64 -mmacosx-version-min=14.0 -o "$OUT/looking-glass-host" $OBJS \
   -framework Foundation -framework AppKit -framework ScreenCaptureKit \
@@ -70,5 +72,7 @@ clang -arch x86_64 -mmacosx-version-min=14.0 -o "$OUT/looking-glass-host" $OBJS 
 clang -arch x86_64 -mmacosx-version-min=14.0 -O2 -fobjc-arc -Wall \
   -o "$OUT/lg-vdisplay" vdisplay/lg-vdisplay.m \
   -framework Foundation -framework CoreGraphics
-codesign -f -s - "$OUT/looking-glass-host" "$OUT/lg-vdisplay"
+codesign -f -s - --entitlements \
+  "$LG/host/platform/Darwin/looking-glass-host.entitlements" "$OUT/looking-glass-host"
+codesign -f -s - "$OUT/lg-vdisplay"
 echo "built $OUT/looking-glass-host $OUT/lg-vdisplay"

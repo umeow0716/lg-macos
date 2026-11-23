@@ -39,6 +39,13 @@
 
 #include <lgmp/host.h>
 
+#ifdef __APPLE__
+// Direct input: on Windows the IDD provides it; here the host app is the
+// LGMP host, so it serves the input queue itself.
+#include "input.h"
+#include "interface/inputsink.h"
+#endif
+
 #include <stdio.h>
 #include <inttypes.h>
 #include <unistd.h>
@@ -129,6 +136,9 @@ struct app
   enum AppState state;
   _Atomic(enum LGMPTimerState) lgmpTimerState;
   LGTimer  * lgmpTimer;
+#ifdef __APPLE__
+  bool       directInput;
+#endif
   LGThread * frameThread;
   bool threadsStarted;
 };
@@ -169,6 +179,13 @@ static struct Option options[] =
     .value.x_string = "",
     .validator      = validateCaptureBackend,
     .getValues      = getValuesCaptureBackend
+  },
+  {
+    .module         = "app",
+    .name           = "directInput",
+    .description    = "Accept keyboard and mouse input over LGMP (virtual HID device)",
+    .type           = OPTION_TYPE_BOOL,
+    .value.x_bool   = true,
   },
   {
     .module         = "app",
@@ -717,6 +734,9 @@ static void lgmpShutdown(void)
 {
   if (app.lgmpTimer)
     lgTimerDestroy(app.lgmpTimer);
+#ifdef __APPLE__
+  input_shutdown();
+#endif
 
   for(int i = 0; i < LGMP_Q_FRAME_LEN; ++i)
     lgmpHostMemFree(&app.frameMemory[i]);
@@ -776,6 +796,10 @@ static bool newKVMFRData(KVMFRUserData * dst)
       .version  = KVMFR_VERSION,
       .features = os_hasSetCursorPos() ? KVMFR_FEATURE_SETCURSORPOS : 0
     };
+#ifdef __APPLE__
+    if (app.directInput)
+      kvmfr.features |= KVMFR_FEATURE_INPUT;
+#endif
     strncpy(kvmfr.hostver, BUILD_VERSION, sizeof(kvmfr.hostver) - 1);
     if (!appendData(dst, &kvmfr, sizeof(kvmfr)))
       return false;
@@ -885,6 +909,11 @@ static bool lgmpSetup(struct IVSHMEM * shmDev)
     memset(lgmpHostMemPtr(app.pointerShapeMemory[i]), 0, MAX_POINTER_SIZE);
   }
 
+#ifdef __APPLE__
+  if (app.directInput && !input_setup(app.lgmp))
+    goto fail_lgmp;
+#endif
+
   const size_t frameMemoryAvail = lgmpHostMemAvail(app.lgmp);
   if (!app.alignSize ||
       (size_t)app.alignSize <
@@ -941,6 +970,11 @@ static bool lgmpSetup(struct IVSHMEM * shmDev)
     DEBUG_ERROR("Failed to create the LGMP timer");
     goto fail_lgmp;
   }
+
+#ifdef __APPLE__
+  if (app.directInput && !input_start())
+    goto fail_lgmp;
+#endif
 
   free(udata.data);
   return true;
@@ -1094,6 +1128,10 @@ int app_main(int argc, char * argv[])
         "Asynchronous" : "Synchronous");
   }
 
+#ifdef __APPLE__
+  app.directInput = option_get_bool("app", "directInput") && inputSink_init();
+#endif
+
   if (!lgmpSetup(&shmDev))
   {
     exitcode = LG_HOST_EXIT_FATAL;
@@ -1244,6 +1282,9 @@ fail_lgmp:
   lgmpShutdown();
 
 fail_ivshmem:
+#ifdef __APPLE__
+  inputSink_free();
+#endif
   ivshmemClose(&shmDev);
   ivshmemFree(&shmDev);
   DEBUG_INFO("Host application exited");
