@@ -387,6 +387,13 @@ static void sck_initOptions(void)
     },
     {
       .module         = "sck",
+      .name           = "showsCursor",
+      .description    = "Let SCK draw the cursor (test: may avoid a separate capture render)",
+      .type           = OPTION_TYPE_BOOL,
+      .value.x_bool   = false
+    },
+    {
+      .module         = "sck",
       .name           = "stamp",
       .description    = "Debug: stamp a frame counter into the top-left corner",
       .type           = OPTION_TYPE_BOOL,
@@ -518,7 +525,7 @@ static bool sck_init(void * ivshmemBase, unsigned * alignSize)
     // floor drops frames whose vblank lands a hair early (~128 of 144 fps).
     config.minimumFrameInterval = refresh ? CMTimeMake(1, refresh) : kCMTimeZero;
     config.pixelFormat          = kCVPixelFormatType_32BGRA;
-    config.showsCursor          = NO;
+    config.showsCursor          = option_get_bool("sck", "showsCursor");
     config.queueDepth           = 4;
 
     this->output = [[LGStreamOutput alloc] init];
