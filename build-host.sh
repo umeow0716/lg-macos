@@ -68,7 +68,7 @@ OBJS="$OBJS $OUT/obj/sck.o $OUT/obj/hidinput.o"
 clang -arch x86_64 -mmacosx-version-min=14.0 -o "$OUT/looking-glass-host" $OBJS \
   -framework Foundation -framework AppKit -framework ScreenCaptureKit \
   -framework CoreMedia -framework CoreVideo -framework CoreGraphics \
-  -framework IOKit -framework Metal
+  -framework IOKit -framework IOSurface -framework Metal
 clang -arch x86_64 -mmacosx-version-min=14.0 -O2 -fobjc-arc -Wall \
   -o "$OUT/lg-vdisplay" vdisplay/lg-vdisplay.m \
   -framework Foundation -framework CoreGraphics

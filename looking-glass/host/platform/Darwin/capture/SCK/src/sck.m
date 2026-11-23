@@ -123,6 +123,7 @@ struct sck
   NSMutableDictionary  * frameBuffers; // data address -> MTLBuffer
   bool                   gpuCopy;     // usable, until a test or copy fails
   bool                   gpuTested;
+  bool                   stamp;
 };
 
 
@@ -191,6 +192,40 @@ static void setLatest(CVPixelBufferRef buffer, NSArray * rects)
   lgSignalEvent(this->frameEvent);
 }
 
+// Debug (sck:stamp): lgtools/counter in the guest draws a 16-bit counter as
+// 8x8 blocks in the bottom-left corner of the screen; decode it to check the
+// order of the captured content. Returns -1 when there is no probe.
+static int decodeProbe(const uint8_t * base, size_t pitch, unsigned height)
+{
+  if (height < 8)
+    return -1;
+  const uint32_t * row = (const uint32_t *)(base + (size_t)(height - 4) * pitch);
+  unsigned v = 0;
+  for (unsigned bit = 0; bit < 16; ++bit)
+  {
+    const uint32_t px = row[bit * 8 + 4];
+    const unsigned g = (px >> 8) & 0xff;
+    if (g > 64 && g < 192)
+      return -1;
+    v = (v << 1) | (g >= 192);
+  }
+  return (int)v;
+}
+
+// logs when the probe goes backwards; where = which stage saw it
+static void checkProbe(const char * where, int * last, unsigned * backs, int v)
+{
+  if (v < 0)
+    return;
+  if (*last >= 0 && (int16_t)(v - *last) < 0)
+  {
+    ++*backs;
+    DEBUG_WARN("probe backwards at %s: %d after %d (%u so far)",
+        where, v, *last, *backs);
+  }
+  *last = v;
+}
+
 @implementation LGStreamOutput
 
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample
@@ -243,6 +278,41 @@ static void setLatest(CVPixelBufferRef buffer, NSArray * rects)
   if (!buffer)
     return;
 
+  if (this->stamp)
+  {
+    // frame order as SCK delivers it: backwards here = SCK/WindowServer
+    static CMTime lastPTS;
+    const CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
+    if (CMTIME_IS_VALID(lastPTS) && CMTimeCompare(pts, lastPTS) <= 0)
+      DEBUG_WARN("SCK PTS not increasing: %.6f after %.6f",
+          CMTimeGetSeconds(pts), CMTimeGetSeconds(lastPTS));
+    lastPTS = pts;
+
+    CVPixelBufferRef buf = CMSampleBufferGetImageBuffer(sample);
+    if (buf && CVPixelBufferLockBaseAddress(buf, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess)
+    {
+      static int last = -1;
+      static unsigned backs;
+      const unsigned before = backs;
+      IOSurfaceRef surf = CVPixelBufferGetIOSurface(buf);
+      const int v = decodeProbe(CVPixelBufferGetBaseAddress(buf),
+          CVPixelBufferGetBytesPerRow(buf), (unsigned)CVPixelBufferGetHeight(buf));
+      checkProbe("SCK delivery", &last, &backs, v);
+
+      // recent deliveries: surface, its seed, the probe and the PTS
+      static struct { uint32_t id, seed; int v; double pts; } ring[16];
+      static unsigned ri;
+      ring[ri++ % 16] = (typeof(ring[0])){ surf ? IOSurfaceGetID(surf) : 0,
+        surf ? IOSurfaceGetSeed(surf) : 0, v, CMTimeGetSeconds(pts) };
+      if (backs != before)
+        for (unsigned k = ri > 16 ? ri - 16 : 0; k < ri; ++k)
+          DEBUG_WARN("  #%u surface %u seed %u probe %d pts %.6f", k,
+              ring[k % 16].id, ring[k % 16].seed, ring[k % 16].v,
+              ring[k % 16].pts);
+      CVPixelBufferUnlockBaseAddress(buf, kCVPixelBufferLock_ReadOnly);
+    }
+  }
+
   NSArray * dirty = info[SCStreamFrameInfoDirtyRects];
   setLatest(buffer, [dirty isKindOfClass:[NSArray class]] ? dirty : nil);
 }
@@ -272,6 +342,13 @@ static void sck_initOptions(void)
       .description    = "Maximum capture rate in frames per second (0 = display rate)",
       .type           = OPTION_TYPE_INT,
       .value.x_int    = 0
+    },
+    {
+      .module         = "sck",
+      .name           = "stamp",
+      .description    = "Debug: stamp a frame counter into the top-left corner",
+      .type           = OPTION_TYPE_BOOL,
+      .value.x_bool   = false
     },
     {
       .module         = "sck",
@@ -468,6 +545,7 @@ static bool sck_init(void * ivshmemBase, unsigned * alignSize)
   damageAll();
 
   this->gpuCopy = false;
+  this->stamp = option_get_bool("sck", "stamp");
   if (option_get_bool("sck", "gpuCopy") && !this->device)
   {
     this->device       = MTLCreateSystemDefaultDevice();
@@ -522,6 +600,30 @@ static bool gpuCopyTest(id<MTLBuffer> buffer)
   return ok;
 }
 
+
+// Debug (sck:stamp): write a frame counter into the top-left corner of every
+// frame posted, 16 bits as 8x8 blocks (white = 1) along the first 8 rows, so
+// a recording of the client shows which posted frame is on screen.
+static void writeStamp(KVMFRFrameBuffer * frame)
+{
+  static uint16_t counter;
+  if (!this->stamp)
+    return;
+  ++counter;
+  uint8_t * data = framebuffer_get_data(frame);
+  static int last = -1;
+  static unsigned backs;
+  checkProbe("IVSHMEM post", &last, &backs,
+      decodeProbe(data, this->pitch, this->dataHeight));
+  for (unsigned y = 0; y < 8 && y < this->dataHeight; ++y)
+  {
+    uint32_t * row = (uint32_t *)(data + (size_t)y * this->pitch);
+    for (unsigned bit = 0; bit < 16; ++bit)
+      for (unsigned x = 0; x < 8; ++x)
+        row[bit * 8 + x] = (counter >> (15 - bit)) & 1 ? 0xffffffff : 0xff000000;
+  }
+}
+
 // rects/count: the regions to copy (count 0 = the whole frame)
 static bool gpuCopyFrame(KVMFRFrameBuffer * frame, size_t maxFrameSize,
     const KVMFRFrameDamageRect * rects, int count)
@@ -574,6 +676,7 @@ static bool gpuCopyFrame(KVMFRFrameBuffer * frame, size_t maxFrameSize,
         (int)cmd.status);
     return false;
   }
+  writeStamp(frame);
   framebuffer_set_write_ptr(frame, (size_t)this->dataHeight * this->pitch);
   return true;
 }
@@ -766,6 +869,7 @@ static CaptureResult sck_getFrame(
         (int)this->pitch, (int)this->dataHeight,
         CVPixelBufferGetBaseAddress(this->current), (int)this->pitch))
     framebuffer_write(frame, CVPixelBufferGetBaseAddress(this->current), size);
+  writeStamp(frame);
   framebuffer_set_write_ptr(frame, size);
   if (unlink("/tmp/lg-dump") == 0)
   {
