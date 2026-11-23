@@ -31,6 +31,7 @@
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #include <IOKit/IOKitLib.h>
+#include <LGProtocol/LGMPConfig.h>
 
 #include "interface/capture.h"
 #include "interface/platform.h"
@@ -57,6 +58,14 @@ int rectsMergeOverlapping(KVMFRFrameDamageRect * rects, int count);
 #define LG_VDISPLAY_PRODUCT 0x0001
 
 #define SCK_MAX_DIRTY_RECTS 256
+
+// Damage accumulated since some point; full = everything.
+struct Damage
+{
+  KVMFRFrameDamageRect rects[SCK_MAX_DIRTY_RECTS];
+  unsigned count;
+  bool     full;
+};
 
 @interface LGStreamOutput : NSObject <SCStreamOutput, SCStreamDelegate>
 @end
@@ -85,13 +94,17 @@ struct sck
 
   LGThread * pointerThread;
 
-  // Damage, as the Windows D12 backend tracks it: SCK's dirty rects of the
-  // pending frame (accumulated over frames replaced before capture), of the
-  // frame being copied, and of the frame copied before it. full = whole frame.
-  KVMFRFrameDamageRect latestRects[SCK_MAX_DIRTY_RECTS], currentRects[SCK_MAX_DIRTY_RECTS],
-                       priorRects[SCK_MAX_DIRTY_RECTS];
-  unsigned latestCount, currentCount, priorCount;
-  bool     latestFull, currentFull, priorFull;
+  // SCK's dirty rects of the pending frame, accumulated over frames replaced
+  // before capture.
+  KVMFRFrameDamageRect latestRects[SCK_MAX_DIRTY_RECTS];
+  unsigned latestCount;
+  bool     latestFull;
+  // Per IVSHMEM frame buffer: everything that changed since that buffer was
+  // last written, so each buffer always ends up a complete image whatever
+  // order the app fills them in and whatever frames it fails to post. And the
+  // damage not yet delivered to the client, reported with the next frame.
+  struct Damage bufferDamage[LGMP_Q_FRAME_LEN];
+  struct Damage unsent;
 
   // On a software-composited display (QEMU's virtio display) the stream
   // delivers nothing at all; poll with screenshots until it does.
@@ -114,6 +127,28 @@ struct sck
 
 
 static struct sck * this = NULL;
+
+static void damageAdd(struct Damage * d, const KVMFRFrameDamageRect * rects,
+    unsigned count, bool full)
+{
+  if (d->full)
+    return;
+  if (full || d->count + count > SCK_MAX_DIRTY_RECTS)
+  {
+    d->full  = true;
+    d->count = 0;
+    return;
+  }
+  memcpy(d->rects + d->count, rects, count * sizeof(*rects));
+  d->count = (unsigned)rectsMergeOverlapping(d->rects, (int)(d->count + count));
+}
+
+static void damageAll(void)
+{
+  for (int i = 0; i < LGMP_Q_FRAME_LEN; ++i)
+    this->bufferDamage[i] = (struct Damage){ .full = true };
+  this->unsent = (struct Damage){ .full = true };
+}
 
 // rects == NULL: the whole frame changed (or SCK said nothing)
 static void setLatest(CVPixelBufferRef buffer, NSArray * rects)
@@ -237,6 +272,13 @@ static void sck_initOptions(void)
       .description    = "Maximum capture rate in frames per second (0 = display rate)",
       .type           = OPTION_TYPE_INT,
       .value.x_int    = 0
+    },
+    {
+      .module         = "sck",
+      .name           = "damage",
+      .description    = "Copy and report only SCK's dirty rects (they can miss changes)",
+      .type           = OPTION_TYPE_BOOL,
+      .value.x_bool   = false
     },
     {
       .module         = "sck",
@@ -421,6 +463,9 @@ static bool sck_init(void * ivshmemBase, unsigned * alignSize)
     ++this->formatVer;
     DEBUG_INFO("Capture Size     : %u x %u", this->width, this->height);
   }
+
+  // the frame buffers hold whatever an earlier session left there
+  damageAll();
 
   this->gpuCopy = false;
   if (option_get_bool("sck", "gpuCopy") && !this->device)
@@ -614,10 +659,15 @@ static CaptureResult sck_capture(
   this->latest = NULL;
   if (buffer)
   {
-    this->currentFull  = this->latestFull;
-    this->currentCount = this->latestFull ? 0 : this->latestCount;
-    memcpy(this->currentRects, this->latestRects,
-        this->currentCount * sizeof(*this->currentRects));
+    // SCK's dirty rects miss changes (Activity Monitor redraws next to a
+    // reported window went unreported, and stayed stale in one buffer while
+    // the client alternated between buffers), so by default every frame is a
+    // full update; sck:damage uses them as D12 uses DXGI's.
+    const bool full = this->latestFull || !this->latestCount ||
+      !option_get_bool("sck", "damage");
+    for (int i = 0; i < LGMP_Q_FRAME_LEN; ++i)
+      damageAdd(&this->bufferDamage[i], this->latestRects, this->latestCount, full);
+    damageAdd(&this->unsent, this->latestRects, this->latestCount, full);
   }
   [this->lock unlock];
 
@@ -648,6 +698,7 @@ static CaptureResult sck_waitFrame(
     this->height = height;
     this->pitch  = pitch;
     ++this->formatVer;
+    damageAll();
   }
 
   const unsigned maxHeight = maxFrameSize / pitch;
@@ -666,16 +717,12 @@ static CaptureResult sck_waitFrame(
   frame->format           = CAPTURE_FMT_BGRA;
   frame->rotation         = CAPTURE_ROT_0;
   frame->damageRectsCount = 0;
-  if (!this->currentFull)
+  if (!this->unsent.full && this->unsent.count &&
+      this->unsent.count <= KVMFR_MAX_DAMAGE_RECTS)
   {
-    KVMFRFrameDamageRect rects[SCK_MAX_DIRTY_RECTS];
-    memcpy(rects, this->currentRects, this->currentCount * sizeof(*rects));
-    const int count = rectsMergeOverlapping(rects, (int)this->currentCount);
-    if (count > 0 && count <= KVMFR_MAX_DAMAGE_RECTS)
-    {
-      frame->damageRectsCount = count;
-      memcpy(frame->damageRects, rects, count * sizeof(*rects));
-    }
+    frame->damageRectsCount = this->unsent.count;
+    memcpy(frame->damageRects, this->unsent.rects,
+        this->unsent.count * sizeof(*this->unsent.rects));
   }
   return CAPTURE_RESULT_OK;
 }
@@ -689,22 +736,19 @@ static CaptureResult sck_getFrame(
   if (!this->current)
     return CAPTURE_RESULT_REINIT;
 
-  // As D12: copy this frame's damage plus the prior frame's (the frame in
-  // memory must stay consistent for the client's redraws); a fully damaged
-  // frame on either side means a full copy.
+  // Copy everything that changed since this buffer was last written (count 0
+  // = the whole frame); the frame is posted, so its damage is delivered.
   const bool dump = access("/tmp/lg-dump", F_OK) == 0;
-  KVMFRFrameDamageRect rects[SCK_MAX_DIRTY_RECTS * 2];
+  struct Damage * damage = &this->bufferDamage[frameBufferIndex % LGMP_Q_FRAME_LEN];
+  KVMFRFrameDamageRect rects[SCK_MAX_DIRTY_RECTS];
   int count = 0;
-  if (!dump && !this->currentFull && !this->priorFull && this->currentCount)
+  if (!dump && !damage->full && damage->count)
   {
-    memcpy(rects, this->priorRects, this->priorCount * sizeof(*rects));
-    memcpy(rects + this->priorCount, this->currentRects,
-        this->currentCount * sizeof(*rects));
-    count = rectsMergeOverlapping(rects, (int)(this->priorCount + this->currentCount));
+    count = (int)damage->count;
+    memcpy(rects, damage->rects, count * sizeof(*rects));
   }
-  this->priorFull  = this->currentFull || !this->currentCount;
-  this->priorCount = this->priorFull ? 0 : this->currentCount;
-  memcpy(this->priorRects, this->currentRects, this->priorCount * sizeof(*rects));
+  *damage = (struct Damage){ 0 };
+  this->unsent = (struct Damage){ 0 };
 
   if (this->gpuCopy && !dump)
   {
