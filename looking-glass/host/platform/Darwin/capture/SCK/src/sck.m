@@ -29,6 +29,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <AppKit/AppKit.h>
+#import <Metal/Metal.h>
 
 #include "interface/capture.h"
 #include "interface/platform.h"
@@ -41,6 +42,7 @@
 
 #include <stdatomic.h>
 #include <string.h>
+#include <unistd.h>
 
 // Must match lg-vdisplay
 #define LG_VDISPLAY_VENDOR  0x4c47
@@ -80,6 +82,16 @@ struct sck
   dispatch_source_t       pollTimer;
   _Atomic(bool)           streamAlive;
   _Atomic(bool)           polling;
+
+  // GPU copy straight into IVSHMEM, as the Windows D12 backend does with
+  // OpenExistingHeapFromAddress: each frame buffer's data area is wrapped in
+  // a no-copy MTLBuffer and the captured IOSurface is blitted into it.
+  id<MTLDevice>          device;
+  id<MTLCommandQueue>    commandQueue;
+  CVMetalTextureCacheRef textureCache;
+  NSMutableDictionary  * frameBuffers; // data address -> MTLBuffer
+  bool                   gpuCopy;     // usable, until a test or copy fails
+  bool                   gpuTested;
 };
 
 
@@ -177,6 +189,13 @@ static void sck_initOptions(void)
       .description    = "Maximum capture rate in frames per second (0 = display rate)",
       .type           = OPTION_TYPE_INT,
       .value.x_int    = 0
+    },
+    {
+      .module         = "sck",
+      .name           = "gpuCopy",
+      .description    = "Copy frames into IVSHMEM with the GPU (falls back to the CPU)",
+      .type           = OPTION_TYPE_BOOL,
+      .value.x_bool   = true
     },
     {0}
   };
@@ -348,7 +367,101 @@ static bool sck_init(void * ivshmemBase, unsigned * alignSize)
     DEBUG_INFO("Capture Size     : %u x %u", this->width, this->height);
   }
 
+  this->gpuCopy = false;
+  if (option_get_bool("sck", "gpuCopy") && !this->device)
+  {
+    this->device       = MTLCreateSystemDefaultDevice();
+    this->commandQueue = [this->device newCommandQueue];
+    if (!this->commandQueue || CVMetalTextureCacheCreate(NULL, NULL,
+          this->device, NULL, &this->textureCache) != kCVReturnSuccess)
+      this->device = nil;
+    this->frameBuffers = [NSMutableDictionary dictionary];
+  }
+  this->gpuCopy = this->device != nil;
+  DEBUG_INFO("GPU copy         : %s", this->gpuCopy ? "enabled" : "disabled");
+
   *alignSize = 4096;
+  return true;
+}
+
+// The frame buffer's data area as an MTLBuffer. The app places every data
+// area on a page boundary (alignSize 4096) and sizes it in whole pages.
+static id<MTLBuffer> gpuFrameBuffer(KVMFRFrameBuffer * frame, size_t size)
+{
+  uint8_t * data = framebuffer_get_data(frame);
+  NSValue * key  = [NSValue valueWithPointer:data];
+  id<MTLBuffer> buffer = this->frameBuffers[key];
+  if (!buffer && !((uintptr_t)data & 4095) && !(size & 4095))
+  {
+    buffer = [this->device newBufferWithBytesNoCopy:data length:size
+      options:MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined
+      deallocator:nil];
+    if (buffer)
+      this->frameBuffers[key] = buffer;
+  }
+  return buffer;
+}
+
+// Like d12_heapTest: before the first frame is published, let the GPU write a
+// pattern into the frame buffer and check it from the CPU. A failure leaves
+// the CPU copy in use for good.
+static bool gpuCopyTest(id<MTLBuffer> buffer)
+{
+  volatile uint32_t * words = buffer.contents;
+  words[0] = 0; words[1023] = 0;
+  id<MTLCommandBuffer> cmd = [this->commandQueue commandBuffer];
+  id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+  [blit fillBuffer:buffer range:NSMakeRange(0, 4096) value:0xA5];
+  [blit endEncoding];
+  [cmd commit];
+  [cmd waitUntilCompleted];
+  const bool ok = cmd.status == MTLCommandBufferStatusCompleted &&
+    words[0] == 0xA5A5A5A5 && words[1023] == 0xA5A5A5A5;
+  DEBUG_INFO("GPU copy test    : %s (status %d, %08x %08x)",
+      ok ? "passed" : "failed", (int)cmd.status, words[0], words[1023]);
+  return ok;
+}
+
+static bool gpuCopyFrame(KVMFRFrameBuffer * frame, size_t maxFrameSize)
+{
+  id<MTLBuffer> buffer = gpuFrameBuffer(frame, maxFrameSize);
+  if (!buffer)
+  {
+    DEBUG_WARN("Cannot wrap IVSHMEM in an MTLBuffer, using the CPU copy");
+    return false;
+  }
+  if (!this->gpuTested)
+  {
+    this->gpuTested = true;
+    if (!gpuCopyTest(buffer))
+      return false;
+  }
+
+  CVMetalTextureRef texture = NULL;
+  if (CVMetalTextureCacheCreateTextureFromImage(NULL, this->textureCache,
+        this->current, NULL, MTLPixelFormatBGRA8Unorm, this->width,
+        this->height, 0, &texture) != kCVReturnSuccess || !texture)
+    return false;
+
+  id<MTLCommandBuffer> cmd = [this->commandQueue commandBuffer];
+  id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+  [blit copyFromTexture:CVMetalTextureGetTexture(texture)
+    sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+    sourceSize:MTLSizeMake(this->width, this->dataHeight, 1)
+    toBuffer:buffer destinationOffset:0
+    destinationBytesPerRow:this->pitch
+    destinationBytesPerImage:(NSUInteger)this->pitch * this->dataHeight];
+  [blit endEncoding];
+  [cmd commit];
+  [cmd waitUntilCompleted];
+  CFRelease(texture);
+  if (cmd.status != MTLCommandBufferStatusCompleted)
+  {
+    DEBUG_ERROR("GPU copy failed (status %d), using the CPU copy",
+        (int)cmd.status);
+    return false;
+  }
+  framebuffer_set_write_ptr(frame, (size_t)this->dataHeight * this->pitch);
   return true;
 }
 
@@ -396,6 +509,10 @@ static bool sck_deinit(void)
   if (this->current)
     CVPixelBufferRelease(this->current);
   this->current = NULL;
+
+  // the IVSHMEM mapping may change before the next init: wrap and test anew
+  [this->frameBuffers removeAllObjects];
+  this->gpuTested = false;
   return true;
 }
 
@@ -485,6 +602,16 @@ static CaptureResult sck_getFrame(
 {
   if (!this->current)
     return CAPTURE_RESULT_REINIT;
+
+  if (this->gpuCopy && access("/tmp/lg-dump", F_OK) != 0)
+  {
+    @autoreleasepool
+    {
+      if (gpuCopyFrame(frame, maxFrameSize))
+        return CAPTURE_RESULT_OK;
+    }
+    this->gpuCopy = false;
+  }
 
   CVPixelBufferLockBaseAddress(this->current, kCVPixelBufferLock_ReadOnly);
   framebuffer_write(frame, CVPixelBufferGetBaseAddress(this->current),
