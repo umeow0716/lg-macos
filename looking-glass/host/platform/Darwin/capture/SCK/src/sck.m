@@ -24,6 +24,7 @@
 // rate even without a physical connector.
 
 #include <dlfcn.h>
+#include <mach/mach_time.h>
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreMedia/CoreMedia.h>
@@ -297,6 +298,21 @@ static void checkProbe(const char * where, int * last, unsigned * backs, int v)
       IOSurfaceRef surf = CVPixelBufferGetIOSurface(buf);
       const int v = decodeProbe(CVPixelBufferGetBaseAddress(buf),
           CVPixelBufferGetBytesPerRow(buf), (unsigned)CVPixelBufferGetHeight(buf));
+      // sampled content hash (every 16th pixel of every 4th row, skipping
+      // the probe and stamp rows) to see when the picture actually changes
+      uint32_t hash = 2166136261u;
+      {
+        const uint8_t * base = CVPixelBufferGetBaseAddress(buf);
+        const size_t bpr = CVPixelBufferGetBytesPerRow(buf);
+        const unsigned h = (unsigned)CVPixelBufferGetHeight(buf);
+        const unsigned w = (unsigned)CVPixelBufferGetWidth(buf);
+        for (unsigned y = 8; y + 8 < h; y += 4)
+        {
+          const uint32_t * row = (const uint32_t *)(base + y * bpr);
+          for (unsigned x = 0; x < w; x += 16)
+            hash = (hash ^ row[x]) * 16777619u;
+        }
+      }
       checkProbe("SCK delivery", &last, &backs, v);
 
       // recent deliveries: surface, its seed, the probe and the PTS
@@ -310,6 +326,32 @@ static void checkProbe(const char * where, int * last, unsigned * backs, int v)
               ring[k % 16].id, ring[k % 16].seed, ring[k % 16].v,
               ring[k % 16].pts);
       CVPixelBufferUnlockBaseAddress(buf, kCVPixelBufferLock_ReadOnly);
+
+      // per-frame record for pacing/latency analysis: arrival (uptime ns),
+      // WindowServer display time, probe, dirty rect count and area
+      static FILE * csv;
+      if (!csv && (csv = fopen("/tmp/lg-frames.csv", "w")))
+        fprintf(csv, "arrival_ns,display_ns,probe,dirty,area,hash\n");
+      if (csv)
+      {
+        NSArray * rects = info[SCStreamFrameInfoDirtyRects];
+        double area = 0;
+        if ([rects isKindOfClass:[NSArray class]])
+          for (NSDictionary * dict in rects)
+          {
+            CGRect r;
+            if ([dict isKindOfClass:[NSDictionary class]] &&
+                CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)dict, &r))
+              area += r.size.width * r.size.height;
+          }
+        NSNumber * display = info[SCStreamFrameInfoDisplayTime];
+        static mach_timebase_info_data_t tb;
+        if (!tb.denom)
+          mach_timebase_info(&tb);
+        fprintf(csv, "%llu,%llu,%d,%u,%.0f,%08x\n", now,
+            display ? display.unsignedLongLongValue * tb.numer / tb.denom : 0ULL,
+            v, [rects isKindOfClass:[NSArray class]] ? (unsigned)rects.count : 0, area, hash);
+      }
     }
   }
 
