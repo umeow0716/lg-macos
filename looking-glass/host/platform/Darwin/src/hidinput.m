@@ -18,10 +18,13 @@
  * Temple Place, Suite 330, Boston, MA 02111-1307 USA
  */
 
-/* The direct input sink: a virtual HID device (IOHIDUserDevice) with the
+/* The direct input sink: virtual HID devices (IOHIDUserDevice) with the
  * Windows LGInput driver's report descriptor (idd/LGInput/HIDReports.cpp) and
- * its report splitting (idd/LGInput/ipc/CInputPipeClient.cpp). Creating it
- * needs the com.apple.developer.hid.virtual.device entitlement. */
+ * its report splitting (idd/LGInput/ipc/CInputPipeClient.cpp). Windows turns
+ * each top-level collection into its own device; macOS keeps one service per
+ * device, where the relative mouse's (idle) buttons overrode the absolute
+ * mouse's, so every top-level collection gets its own device here. Creating
+ * them needs the com.apple.developer.hid.virtual.device entitlement. */
 
 #import <Foundation/Foundation.h>
 #include <IOKit/IOKitLib.h>
@@ -55,7 +58,7 @@ enum
   REPORT_CONSUMER       = 4
 };
 
-static const uint8_t REPORT_DESCRIPTOR[] =
+static const uint8_t ABSOLUTE_DESCRIPTOR[] =
 {
   // Absolute mouse, report ID 1.
   0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, REPORT_MOUSE_ABSOLUTE,
@@ -67,7 +70,10 @@ static const uint8_t REPORT_DESCRIPTOR[] =
   0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01,
   0x81, 0x06,                                     // wheel
   0xC0, 0xC0,
+};
 
+static const uint8_t RELATIVE_DESCRIPTOR[] =
+{
   // Relative mouse, report ID 2.
   0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, REPORT_MOUSE_RELATIVE,
   0x09, 0x01, 0xA1, 0x00,
@@ -78,7 +84,10 @@ static const uint8_t REPORT_DESCRIPTOR[] =
   0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01,
   0x81, 0x06,                                     // wheel
   0xC0, 0xC0,
+};
 
+static const uint8_t KEYBOARD_DESCRIPTOR[] =
+{
   // Keyboard, report ID 3.
   0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, REPORT_KEYBOARD,
   0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01,
@@ -107,43 +116,63 @@ struct ConsumerReport      { uint8_t id; uint16_t usage; };
 
 #define WHEEL_MIN (-127)
 
-static IOHIDUserDeviceRef device;
+enum { DEV_ABSOLUTE, DEV_RELATIVE, DEV_KEYBOARD, DEV_COUNT };
+
+static const struct
+{
+  const uint8_t * descriptor;
+  size_t          size;
+  const char    * name;
+}
+DEVICES[DEV_COUNT] =
+{
+  { ABSOLUTE_DESCRIPTOR, sizeof(ABSOLUTE_DESCRIPTOR), "Looking Glass Tablet"   },
+  { RELATIVE_DESCRIPTOR, sizeof(RELATIVE_DESCRIPTOR), "Looking Glass Mouse"    },
+  { KEYBOARD_DESCRIPTOR, sizeof(KEYBOARD_DESCRIPTOR), "Looking Glass Keyboard" },
+};
+
+static IOHIDUserDeviceRef device[DEV_COUNT];
 static uint64_t           state;
 static _Atomic(int)       leds = -1;
 static uint16_t           consumerUsage = UINT16_MAX;
 static bool               absUsed;
 static uint16_t           absX, absY;
 
-static bool submit(const void * report, size_t size)
+static bool submit(int dev, const void * report, size_t size)
 {
-  return IOHIDUserDeviceHandleReportWithTimeStamp(device, mach_absolute_time(),
-      report, size) == kIOReturnSuccess;
+  return IOHIDUserDeviceHandleReportWithTimeStamp(device[dev],
+      mach_absolute_time(), report, size) == kIOReturnSuccess;
 }
 
 bool inputSink_init(void)
 {
-  NSDictionary * properties =
-  @{
-    @kIOHIDReportDescriptorKey :
-      [NSData dataWithBytes:REPORT_DESCRIPTOR length:sizeof(REPORT_DESCRIPTOR)],
-    @kIOHIDVendorIDKey      : @0x1af4,
-    @kIOHIDProductIDKey     : @0x4c47,
-    @kIOHIDManufacturerKey  : @"Looking Glass",
-    @kIOHIDProductKey       : @"Looking Glass Input",
-    @kIOHIDTransportKey     : @"Virtual",
-  };
-  device = IOHIDUserDeviceCreateWithProperties(kCFAllocatorDefault,
-      (__bridge CFDictionaryRef)properties, 0);
-  if (!device)
+  dispatch_queue_t queue =
+    dispatch_queue_create("io.looking-glass.hid", DISPATCH_QUEUE_SERIAL);
+  for (int i = 0; i < DEV_COUNT; ++i)
   {
-    DEBUG_WARN("Direct input unavailable: could not create the virtual HID "
-        "device (needs com.apple.developer.hid.virtual.device)");
-    return false;
+    NSDictionary * properties =
+    @{
+      @kIOHIDReportDescriptorKey :
+        [NSData dataWithBytes:DEVICES[i].descriptor length:DEVICES[i].size],
+      @kIOHIDVendorIDKey      : @0x1af4,
+      @kIOHIDProductIDKey     : @(0x4c47 + i),
+      @kIOHIDManufacturerKey  : @"Looking Glass",
+      @kIOHIDProductKey       : @(DEVICES[i].name),
+      @kIOHIDTransportKey     : @"Virtual",
+    };
+    device[i] = IOHIDUserDeviceCreateWithProperties(kCFAllocatorDefault,
+        (__bridge CFDictionaryRef)properties, 0);
+    if (!device[i])
+    {
+      DEBUG_WARN("Direct input unavailable: could not create the virtual HID "
+          "devices (needs com.apple.developer.hid.virtual.device)");
+      inputSink_free();
+      return false;
+    }
+    IOHIDUserDeviceSetDispatchQueue(device[i], queue);
   }
 
-  IOHIDUserDeviceSetDispatchQueue(device,
-      dispatch_queue_create("io.looking-glass.hid", DISPATCH_QUEUE_SERIAL));
-  IOHIDUserDeviceRegisterSetReportBlock(device,
+  IOHIDUserDeviceRegisterSetReportBlock(device[DEV_KEYBOARD],
       ^IOReturn(IOHIDReportType type, uint32_t reportID,
         const uint8_t * report, CFIndex length)
       {
@@ -158,20 +187,24 @@ bool inputSink_init(void)
         }
         return kIOReturnSuccess;
       });
-  IOHIDUserDeviceActivate(device);
+  for (int i = 0; i < DEV_COUNT; ++i)
+    IOHIDUserDeviceActivate(device[i]);
   state = 1;
-  DEBUG_INFO("Direct input     : virtual HID device");
+  DEBUG_INFO("Direct input     : virtual HID devices");
   return true;
 }
 
 void inputSink_free(void)
 {
-  if (!device)
-    return;
-  IOHIDUserDeviceCancel(device);
-  CFRelease(device);
-  device = NULL;
-  state  = 0;
+  for (int i = 0; i < DEV_COUNT; ++i)
+  {
+    if (!device[i])
+      continue;
+    IOHIDUserDeviceCancel(device[i]);
+    CFRelease(device[i]);
+    device[i] = NULL;
+  }
+  state = 0;
 }
 
 uint64_t inputSink_state(void)
@@ -181,7 +214,7 @@ uint64_t inputSink_state(void)
 
 bool inputSink_reset(void)
 {
-  if (!device)
+  if (!state)
     return false;
   // buttons are per report: release the absolute ones where the pointer is
   const struct MouseAbsoluteReport abs =
@@ -190,9 +223,10 @@ bool inputSink_reset(void)
   const struct KeyboardReport      kbd = { .id = REPORT_KEYBOARD };
   const struct ConsumerReport      con = { .id = REPORT_CONSUMER };
   consumerUsage = 0;
-  return (!absUsed || submit(&abs, sizeof(abs))) &&
-    submit(&rel, sizeof(rel)) && submit(&kbd, sizeof(kbd)) &&
-    submit(&con, sizeof(con));
+  return (!absUsed || submit(DEV_ABSOLUTE, &abs, sizeof(abs))) &&
+    submit(DEV_RELATIVE, &rel, sizeof(rel)) &&
+    submit(DEV_KEYBOARD, &kbd, sizeof(kbd)) &&
+    submit(DEV_KEYBOARD, &con, sizeof(con));
 }
 
 bool inputSink_mouseRelative(int32_t dx, int32_t dy, int32_t wheel,
@@ -209,7 +243,7 @@ bool inputSink_mouseRelative(int32_t dx, int32_t dy, int32_t wheel,
       .wheel   = wheel > INT8_MAX ? INT8_MAX : wheel < WHEEL_MIN ? WHEEL_MIN :
                  wheel,
     };
-    if (!submit(&r, sizeof(r)))
+    if (!submit(DEV_RELATIVE, &r, sizeof(r)))
       return false;
     dx    -= r.x;
     dy    -= r.y;
@@ -233,7 +267,7 @@ bool inputSink_mouseAbsolute(uint16_t x, uint16_t y, int32_t wheel,
       .wheel   = wheel > INT8_MAX ? INT8_MAX : wheel < WHEEL_MIN ? WHEEL_MIN :
                  wheel,
     };
-    if (!submit(&r, sizeof(r)))
+    if (!submit(DEV_ABSOLUTE, &r, sizeof(r)))
       return false;
     wheel -= r.wheel;
   }
@@ -259,12 +293,12 @@ bool inputSink_keyboard(uint8_t modifiers, const uint8_t keys[6])
       default:   r.keys[n++] = keys[i];          break;
     }
 
-  if (!submit(&r, sizeof(r)))
+  if (!submit(DEV_KEYBOARD, &r, sizeof(r)))
     return false;
   if (consumer == consumerUsage)
     return true;
   const struct ConsumerReport c = { .id = REPORT_CONSUMER, .usage = consumer };
-  if (!submit(&c, sizeof(c)))
+  if (!submit(DEV_KEYBOARD, &c, sizeof(c)))
     return false;
   consumerUsage = consumer;
   return true;
