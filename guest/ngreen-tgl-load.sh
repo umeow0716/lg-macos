@@ -7,6 +7,10 @@
 until /usr/sbin/kextstat -l -b com.StezzaPilot.NootedGreen | grep -q NootedGreen; do
   sleep 0.2
 done
+# The ICL accelerator (-ngicl) is in the System KC: nothing to load.
+icl=
+/usr/sbin/sysctl -n kern.bootargs | grep -q -- -ngicl && icl=1
+if [ -z "$icl" ]; then
 # Lilu arms its kext load hook shortly after the plugin itself starts; a load
 # before that skips the NootedGreen patches and leaves the accelerator idle.
 sleep 5
@@ -20,6 +24,7 @@ for i in $(seq 30); do
   sleep 3
 done
 [ -n "$loaded" ] || exit 1
+fi
 
 # WindowServer picks its compositor once, at its start, and it starts before
 # the accelerator: restart it so it composites with Metal. loginwindow only
@@ -27,6 +32,8 @@ done
 # didRunThisBoot; drop that so the restarted loginwindow logs in again. It
 # also locks the screen if the killed session had its shield up at the time.
 /usr/sbin/sysctl -n kern.bootargs | grep -q -- -ngnowsrestart && exit 0
+# ICL starts before WindowServer, which then picks Metal by itself.
+[ -n "$icl" ] && exit 0
 until /usr/sbin/ioreg -r -c IntelAccelerator -d 1 | grep -q IntelAccelerator; do sleep 1; done
 sleep 2
 rm -f /var/run/com.apple.loginwindow.didRunThisBoot

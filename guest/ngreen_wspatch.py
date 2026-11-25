@@ -47,6 +47,12 @@ if vendors and pred and useiop:
     if p.ReadUnsignedFromMemory(vendors, 4, e) == 0:
         p.WriteMemory(vendors, (2).to_bytes(4, "little"), e)   # kGPUVendorIntel
         p.WriteMemory(pred, (2**64 - 1).to_bytes(8, "little"), e)  # dispatch_once done
+    # Even with a vendor found (the ICL accelerator names one), the display
+    # pipes check clears useIOP: set it in either case.
+    import os
+    if os.path.exists("/etc/ngreen-noiop"):
+        print("ngpatch: IOPresentment left off (/etc/ngreen-noiop)")
+    else:
         p.WriteMemory(useiop, b"\x01", e)
         print("ngpatch: IOPresentment on", e.Success())
 else:

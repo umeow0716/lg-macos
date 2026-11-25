@@ -13,6 +13,14 @@ while :; do
         -o "command script import /usr/local/libexec/ngreen_wspatch.py" -o detach 2>&1 |
         grep ngpatch; then
       done=$ws
+      # CoreDisplay's display pipes check clears useIOP again during the
+      # session start that follows a WindowServer start: set it again later.
+      (for d in 15 30 60; do
+        sleep $d
+        [ "$(/usr/bin/pgrep -x WindowServer)" = "$ws" ] || exit 0
+        /usr/bin/lldb -p "$ws" --batch \
+          -o "command script import /usr/local/libexec/ngreen_wspatch.py" -o detach 2>&1 | grep "IOPresentment"
+      done) &
     fi
   fi
   sleep 1
