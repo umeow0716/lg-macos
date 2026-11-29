@@ -431,8 +431,13 @@ static CGDirectDisplayID findVirtualDisplay(void)
   CGDirectDisplayID displays[16];
   uint32_t count = 0;
 
-  // lg-vdisplay may still be starting
-  for (int retry = 0; retry < 50; ++retry)
+  // lg-vdisplay may still be starting: wait for it on the first start only.
+  // A capture restart (display resized) would otherwise freeze the client for
+  // 5 s whenever the main display is captured.
+  static bool waited = false;
+  const int retries = waited ? 1 : 50;
+  waited = true;
+  for (int retry = 0; retry < retries; ++retry)
   {
     CGGetOnlineDisplayList(16, displays, &count);
     for (uint32_t i = 0; i < count; ++i)
@@ -440,7 +445,8 @@ static CGDirectDisplayID findVirtualDisplay(void)
           CGDisplayModelNumber (displays[i]) == LG_VDISPLAY_PRODUCT &&
           CGDisplayPixelsWide  (displays[i]) > 1)
         return displays[i];
-    usleep(100000);
+    if (retry + 1 < retries)
+      usleep(100000);
   }
 
   DEBUG_WARN("lg-vdisplay is not running, capturing the main display");
