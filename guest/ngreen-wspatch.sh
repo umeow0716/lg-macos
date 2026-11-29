@@ -5,6 +5,20 @@
 # when a flattened layer's surface is already the current target, and
 # CoreDisplay keeps IOPresentment (GPU-composited displays) off unless the
 # kernel provides a display pipe for the display. See ngreen_wspatch.py.
+#
+# NootedGreen's ICL path needs none of it: its kernel display pipe and
+# framebuffer vendor name keep IOPresentment on, so WindowServer composites
+# with Metal from the start and never reaches the software renderer's
+# asserts. It reports that as debug.ngiop = 3, set before WindowServer starts.
+# (The TGL accelerator loads after WindowServer starts: patch there.)
+/usr/sbin/sysctl -n kern.bootargs | grep -q -- -ngicl &&
+for i in $(seq 30); do
+  if [ "$(/usr/sbin/sysctl -n debug.ngiop 2>/dev/null)" = 3 ]; then
+    echo "kernel display pipe present: nothing to patch"
+    exit 0
+  fi
+  sleep 1
+done
 done=
 killed=0
 while :; do
