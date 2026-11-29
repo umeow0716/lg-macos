@@ -31,11 +31,14 @@ for site in sites:
 
 # CoreDisplay gives a display IOSurface-backed (GPU-composited) surfaces only
 # with IOPresentment, which it enables when every IOFramebuffer's class names
-# a known GPU vendor. Here the only framebuffers are IONDRVFramebuffer (boot
-# and virtio), so the vendor set is empty, IOPresentment stays off and
-# WindowServer composites every display, the capture target included, in
-# software (6 cores for ~1 frame/s). Report the Intel iGPU and turn it on;
-# CoreDisplay checks on each surface request, so live displays switch over.
+# a known GPU vendor and IOPresentment has a display pipe for it. Here the only
+# framebuffers are IONDRVFramebuffer (boot and virtio): without help the vendor
+# set is empty, IOPresentment stays off and WindowServer composites every
+# display, the capture target included, in software (6 cores for ~1 frame/s).
+# NootedGreen's ICL path names the vendor and adds a kernel display pipe for
+# the virtio display (kern_iop.cpp); without that pipe report the Intel iGPU
+# and turn IOPresentment on here. CoreDisplay checks on each surface request,
+# so live displays switch over.
 cd = target.FindModule(lldb.SBFileSpec("CoreDisplay"))
 def cdsym(name):
     syms = cd.FindSymbols(name)
@@ -47,12 +50,17 @@ if vendors and pred and useiop:
     if p.ReadUnsignedFromMemory(vendors, 4, e) == 0:
         p.WriteMemory(vendors, (2).to_bytes(4, "little"), e)   # kGPUVendorIntel
         p.WriteMemory(pred, (2**64 - 1).to_bytes(8, "little"), e)  # dispatch_once done
-    # Even with a vendor found (the ICL accelerator names one), the display
-    # pipes check clears useIOP: set it in either case.
-    import os
-    if os.path.exists("/etc/ngreen-noiop"):
+    import os, subprocess
+    # debug.ngiop: 1 pipe | 2 AGDC. CoreDisplay may not have looked for pipes
+    # yet when this runs right after WindowServer starts: ask the kernel.
+    kpipe = subprocess.run(["/usr/sbin/sysctl", "-n", "debug.ngiop"], capture_output=True, text=True).stdout.strip()
+    if kpipe == "3":
+        print("ngpatch: IOPresentment display pipe from the kernel")
+    elif os.path.exists("/etc/ngreen-noiop"):
         print("ngpatch: IOPresentment left off (/etc/ngreen-noiop)")
     else:
+        # No pipe: CoreDisplay's display pipes check clears useIOP (again
+        # during session start, see ngreen-wspatch.sh): set it.
         p.WriteMemory(useiop, b"\x01", e)
         print("ngpatch: IOPresentment on", e.Success())
 else:
