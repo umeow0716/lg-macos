@@ -792,6 +792,24 @@ static CaptureResult sck_capture(
   unsigned frameBufferIndex,
   KVMFRFrameBuffer * frame)
 {
+  // The stream keeps the size it started with and scales a resized display
+  // into it: restart at the new size (checked 4x a second; no run loop for
+  // display reconfiguration callbacks here).
+  static uint64_t lastSizeCheck;
+  const uint64_t now = microtime();
+  if (now - lastSizeCheck > 250000)
+  {
+    lastSizeCheck = now;
+    const unsigned w = (unsigned)CGDisplayPixelsWide(this->displayID);
+    const unsigned h = (unsigned)CGDisplayPixelsHigh(this->displayID);
+    if (w && h && (w != this->width || h != this->height))
+    {
+      DEBUG_INFO("Display resized %ux%u -> %ux%u, restarting capture",
+          this->width, this->height, w, h);
+      return CAPTURE_RESULT_REINIT;
+    }
+  }
+
   // LGMP pointer memory only exists once the app is capturing for a client
   if (!this->pointerThread &&
       !lgCreateThread("SCKPointer", pointerThread, NULL, &this->pointerThread))

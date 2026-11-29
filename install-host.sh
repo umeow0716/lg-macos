@@ -82,6 +82,10 @@ if [ "$user" != root ]; then
   [ "${LG_VDISPLAY:-0}" = 1 ] && ! launchctl print "gui/$uid/io.looking-glass.vdisplay" >/dev/null 2>&1 &&
     launchctl bootstrap "gui/$uid" /Library/LaunchAgents/io.looking-glass.vdisplay.plist
   launchctl bootout "gui/$uid/io.looking-glass.host" 2>/dev/null || true
-  launchctl bootstrap "gui/$uid" /Library/LaunchAgents/io.looking-glass.host.plist
+  # bootout returns before the old instance is gone (bootstrap then fails with 5)
+  for _ in 1 2 3 4 5; do
+    launchctl bootstrap "gui/$uid" /Library/LaunchAgents/io.looking-glass.host.plist 2>/dev/null && break
+    sleep 1
+  done
 fi
 echo installed
