@@ -8,7 +8,7 @@ Windows IDD's input driver plays), so an unmodified Looking Glass client needs
 no SPICE input or emulated USB/PS/2 devices.
 
 `looking-glass/` is imported from [Looking Glass](https://looking-glass.io)
-B7-826-236efcb1, with the macOS (Darwin) host platform added.
+B8-rc1, with the macOS (Darwin) host platform added.
 
 ## License
 
