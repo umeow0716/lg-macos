@@ -43,6 +43,7 @@
 // Direct input: on Windows the IDD provides it; here the host app is the
 // LGMP host, so it serves the input queue itself.
 #include "input.h"
+#include "clipboard.h"
 #include "interface/inputsink.h"
 #endif
 
@@ -138,6 +139,7 @@ struct app
   LGTimer  * lgmpTimer;
 #ifdef __APPLE__
   bool       directInput;
+  bool       clipboard;
 #endif
   LGThread * frameThread;
   bool threadsStarted;
@@ -184,6 +186,13 @@ static struct Option options[] =
     .module         = "app",
     .name           = "directInput",
     .description    = "Accept keyboard and mouse input over LGMP (virtual HID device)",
+    .type           = OPTION_TYPE_BOOL,
+    .value.x_bool   = true,
+  },
+  {
+    .module         = "app",
+    .name           = "clipboard",
+    .description    = "Sync the clipboard with the client over LGMP",
     .type           = OPTION_TYPE_BOOL,
     .value.x_bool   = true,
   },
@@ -736,6 +745,7 @@ static void lgmpShutdown(void)
     lgTimerDestroy(app.lgmpTimer);
 #ifdef __APPLE__
   input_shutdown();
+  clipboard_shutdown();
 #endif
 
   for(int i = 0; i < LGMP_Q_FRAME_LEN; ++i)
@@ -799,6 +809,8 @@ static bool newKVMFRData(KVMFRUserData * dst)
 #ifdef __APPLE__
     if (app.directInput)
       kvmfr.features |= KVMFR_FEATURE_INPUT;
+    if (app.clipboard)
+      kvmfr.features |= KVMFR_FEATURE_CLIPBOARD;
 #endif
     strncpy(kvmfr.hostver, BUILD_VERSION, sizeof(kvmfr.hostver) - 1);
     if (!appendData(dst, &kvmfr, sizeof(kvmfr)))
@@ -912,6 +924,8 @@ static bool lgmpSetup(struct IVSHMEM * shmDev)
 #ifdef __APPLE__
   if (app.directInput && !input_setup(app.lgmp))
     goto fail_lgmp;
+  if (app.clipboard && !clipboard_setup(app.lgmp))
+    goto fail_lgmp;
 #endif
 
   const size_t frameMemoryAvail = lgmpHostMemAvail(app.lgmp);
@@ -973,6 +987,8 @@ static bool lgmpSetup(struct IVSHMEM * shmDev)
 
 #ifdef __APPLE__
   if (app.directInput && !input_start())
+    goto fail_lgmp;
+  if (app.clipboard && !clipboard_start())
     goto fail_lgmp;
 #endif
 
@@ -1130,6 +1146,7 @@ int app_main(int argc, char * argv[])
 
 #ifdef __APPLE__
   app.directInput = option_get_bool("app", "directInput") && inputSink_init();
+  app.clipboard   = option_get_bool("app", "clipboard");
 #endif
 
   if (!lgmpSetup(&shmDev))

@@ -62,10 +62,17 @@ clang $CFLAGS -fobjc-arc -c "$LG/host/platform/Darwin/capture/SCK/src/sck.m" \
   -o "$OUT/obj/sck.o" &
 clang $CFLAGS -fobjc-arc -c "$LG/host/platform/Darwin/src/hidinput.m" \
   -o "$OUT/obj/hidinput.o" &
+CXXFLAGS="$(echo "$CFLAGS" | sed 's/-std=gnu11/-std=gnu++17/; s/-ffast-math//')"
+CLIP=$LG/host/platform/Darwin/src/clipboard
+for f in CLGMPClipboardFiles CLGMPClipboardTransport; do
+  clang++ $CXXFLAGS -c "$CLIP/$f.cpp" -o "$OUT/obj/$f.o" &
+  OBJS="$OBJS $OUT/obj/$f.o"
+done
+clang++ $CXXFLAGS -fobjc-arc -c "$CLIP/pasteboard.mm" -o "$OUT/obj/pasteboard.o" &
 wait
-OBJS="$OBJS $OUT/obj/sck.o $OUT/obj/hidinput.o"
+OBJS="$OBJS $OUT/obj/sck.o $OUT/obj/hidinput.o $OUT/obj/pasteboard.o"
 
-clang -arch x86_64 -mmacosx-version-min=14.0 -o "$OUT/looking-glass-host" $OBJS \
+clang++ -arch x86_64 -mmacosx-version-min=14.0 -o "$OUT/looking-glass-host" $OBJS \
   -framework Foundation -framework AppKit -framework ScreenCaptureKit \
   -framework CoreMedia -framework CoreVideo -framework CoreGraphics \
   -framework IOKit -framework IOSurface -framework Metal
