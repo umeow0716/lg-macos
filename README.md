@@ -2,7 +2,7 @@
 
 Looking Glass host for macOS guests: ScreenCaptureKit capture with GPU
 (Metal) copies into IVSHMEM, an IVSHMEM kext, a virtual display, and
-event-driven cursor updates from [NootedGreen](https://github.com/umeow0716/NootedGreen),
+event-driven cursor updates from [NootedYellow](https://github.com/umeow0716/NootedYellow),
 and direct keyboard/mouse input over LGMP (a virtual HID device, the role the
 Windows IDD's input driver plays), and clipboard sync over LGMP (text and
 images, bridged to the general pasteboard), so an unmodified Looking Glass

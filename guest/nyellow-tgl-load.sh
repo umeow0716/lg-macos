@@ -1,18 +1,18 @@
 #!/bin/sh
-# Start the TGL accelerator once NootedGreen (which patches it on load) is up.
-# Remove /etc/ngreen-tgl-autoload to keep the accelerator off at boot.
-# Boot with -ngnotglauto to skip it once (e.g. from the OpenCore picker).
-[ -e /etc/ngreen-tgl-autoload ] || exit 0
-/usr/sbin/sysctl -n kern.bootargs | grep -q -- -ngnotglauto && exit 0
-until /usr/sbin/kextstat -l -b com.StezzaPilot.NootedGreen | grep -q NootedGreen; do
+# Start the TGL accelerator once NootedYellow (which patches it on load) is up.
+# Remove /etc/nyellow-tgl-autoload to keep the accelerator off at boot.
+# Boot with -nynotglauto to skip it once (e.g. from the OpenCore picker).
+[ -e /etc/nyellow-tgl-autoload ] || exit 0
+/usr/sbin/sysctl -n kern.bootargs | grep -q -- -nynotglauto && exit 0
+until /usr/sbin/kextstat -l -b dev.umeow0716.NootedYellow | grep -q NootedYellow; do
   sleep 0.2
 done
-# The ICL accelerator (-ngicl) is in the System KC: nothing to load.
+# The ICL accelerator (-nyicl) is in the System KC: nothing to load.
 icl=
-/usr/sbin/sysctl -n kern.bootargs | grep -q -- -ngicl && icl=1
+/usr/sbin/sysctl -n kern.bootargs | grep -q -- -nyicl && icl=1
 if [ -z "$icl" ]; then
 # Lilu arms its kext load hook shortly after the plugin itself starts; a load
-# before that skips the NootedGreen patches and leaves the accelerator idle.
+# before that skips the NootedYellow patches and leaves the accelerator idle.
 sleep 5
 # Early in boot kernelmanagerd may not take requests yet (and kmutil still
 # exits 0), so retry until the accelerator shows up.
@@ -31,7 +31,7 @@ fi
 # auto-logs in on its first run after boot, which it remembers in
 # didRunThisBoot; drop that so the restarted loginwindow logs in again. It
 # also locks the screen if the killed session had its shield up at the time.
-/usr/sbin/sysctl -n kern.bootargs | grep -q -- -ngnowsrestart && exit 0
+/usr/sbin/sysctl -n kern.bootargs | grep -q -- -nynowsrestart && exit 0
 # ICL starts before WindowServer, which then picks Metal by itself.
 [ -n "$icl" ] && exit 0
 until /usr/sbin/ioreg -r -c IntelAccelerator -d 1 | grep -q IntelAccelerator; do sleep 1; done

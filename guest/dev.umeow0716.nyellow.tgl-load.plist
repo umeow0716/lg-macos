@@ -3,16 +3,16 @@
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>io.ngreen.tgl-load</string>
+	<string>dev.umeow0716.nyellow.tgl-load</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/usr/local/libexec/ngreen-tgl-load.sh</string>
+		<string>/usr/local/libexec/nyellow-tgl-load.sh</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>StandardOutPath</key>
-	<string>/var/log/ngreen-tgl-load.log</string>
+	<string>/var/log/nyellow-tgl-load.log</string>
 	<key>StandardErrorPath</key>
-	<string>/var/log/ngreen-tgl-load.log</string>
+	<string>/var/log/nyellow-tgl-load.log</string>
 </dict>
 </plist>

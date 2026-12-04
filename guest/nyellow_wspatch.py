@@ -1,4 +1,4 @@
-# lldb script for ngreen-wspatch.sh: drop two asserts in CoreAnimation's
+# lldb script for nyellow-wspatch.sh: drop two asserts in CoreAnimation's
 # CA::OGL::Context::push_surface in the attached WindowServer.
 # FlattenManager shares a flattened layer's surface across render contexts;
 # when another context (a capture, a new display) pushes it, it is neither
@@ -23,11 +23,11 @@ for site in sites:
     pattern = bytes.fromhex(site)
     at = code.find(pattern) if code else -1
     if at < 0 or code.find(pattern, at + 1) >= 0:
-        print("ngpatch: no unique match for", site)
+        print("nypatch: no unique match for", site)
         continue
     je = base + at + len(pattern) - 2
     n = p.WriteMemory(je, bytes.fromhex("660f1f440000"), e)
-    print("ngpatch: patched", hex(je), n, e.Success())
+    print("nypatch: patched", hex(je), n, e.Success())
 
 # CoreDisplay gives a display IOSurface-backed (GPU-composited) surfaces only
 # with IOPresentment, which it enables when every IOFramebuffer's class names
@@ -35,7 +35,7 @@ for site in sites:
 # framebuffers are IONDRVFramebuffer (boot and virtio): without help the vendor
 # set is empty, IOPresentment stays off and WindowServer composites every
 # display, the capture target included, in software (6 cores for ~1 frame/s).
-# NootedGreen's ICL path names the vendor and adds a kernel display pipe for
+# NootedYellow's ICL path names the vendor and adds a kernel display pipe for
 # the virtio display (kern_iop.cpp); without that pipe report the Intel iGPU
 # and turn IOPresentment on here. CoreDisplay checks on each surface request,
 # so live displays switch over.
@@ -55,13 +55,13 @@ if vendors and pred and useiop:
     # yet when this runs right after WindowServer starts: ask the kernel.
     kpipe = subprocess.run(["/usr/sbin/sysctl", "-n", "debug.ngiop"], capture_output=True, text=True).stdout.strip()
     if kpipe == "3":
-        print("ngpatch: IOPresentment display pipe from the kernel")
-    elif os.path.exists("/etc/ngreen-noiop"):
-        print("ngpatch: IOPresentment left off (/etc/ngreen-noiop)")
+        print("nypatch: IOPresentment display pipe from the kernel")
+    elif os.path.exists("/etc/nyellow-noiop"):
+        print("nypatch: IOPresentment left off (/etc/nyellow-noiop)")
     else:
         # No pipe: CoreDisplay's display pipes check clears useIOP (again
-        # during session start, see ngreen-wspatch.sh): set it.
+        # during session start, see nyellow-wspatch.sh): set it.
         p.WriteMemory(useiop, b"\x01", e)
-        print("ngpatch: IOPresentment on", e.Success())
+        print("nypatch: IOPresentment on", e.Success())
 else:
-    print("ngpatch: CoreDisplay IOPresentment symbols not found")
+    print("nypatch: CoreDisplay IOPresentment symbols not found")

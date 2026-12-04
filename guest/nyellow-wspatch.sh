@@ -4,14 +4,14 @@
 # CoreAnimation's software renderer aborts in CA::OGL::Context::push_surface
 # when a flattened layer's surface is already the current target, and
 # CoreDisplay keeps IOPresentment (GPU-composited displays) off unless the
-# kernel provides a display pipe for the display. See ngreen_wspatch.py.
+# kernel provides a display pipe for the display. See nyellow_wspatch.py.
 #
-# NootedGreen's ICL path needs none of it: its kernel display pipe and
+# NootedYellow's ICL path needs none of it: its kernel display pipe and
 # framebuffer vendor name keep IOPresentment on, so WindowServer composites
 # with Metal from the start and never reaches the software renderer's
 # asserts. It reports that as debug.ngiop = 3, set before WindowServer starts.
 # (The TGL accelerator loads after WindowServer starts: patch there.)
-/usr/sbin/sysctl -n kern.bootargs | grep -q -- -ngicl &&
+/usr/sbin/sysctl -n kern.bootargs | grep -q -- -nyicl &&
 for i in $(seq 30); do
   if [ "$(/usr/sbin/sysctl -n debug.ngiop 2>/dev/null)" = 3 ]; then
     echo "kernel display pipe present: nothing to patch"
@@ -26,8 +26,8 @@ while :; do
   if [ -n "$ws" ] && [ "$ws" != "$done" ]; then
     # Patch first: the asserts fire within seconds of the first frames.
     if /usr/bin/lldb -p "$ws" --batch \
-        -o "command script import /usr/local/libexec/ngreen_wspatch.py" -o detach 2>&1 |
-        grep ngpatch; then
+        -o "command script import /usr/local/libexec/nyellow_wspatch.py" -o detach 2>&1 |
+        grep nypatch; then
       prev=$done
       done=$ws
       # A WindowServer that restarts after the first one ends the login
@@ -56,7 +56,7 @@ while :; do
         sleep $d
         [ "$(/usr/bin/pgrep -x WindowServer)" = "$ws" ] || exit 0
         /usr/bin/lldb -p "$ws" --batch \
-          -o "command script import /usr/local/libexec/ngreen_wspatch.py" -o detach 2>&1 | grep "IOPresentment on"
+          -o "command script import /usr/local/libexec/nyellow_wspatch.py" -o detach 2>&1 | grep "IOPresentment on"
       done) &
     fi
   fi

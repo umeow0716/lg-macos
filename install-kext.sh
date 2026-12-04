@@ -4,7 +4,8 @@ set -eu
 cd "$(dirname "$0")"
 kc=/Library/KernelCollections/AuxiliaryKernelExtensions.kc
 
-rm -rf /Library/Extensions/NGXe.kext # merged into NootedGreen
+rm -rf /Library/Extensions/NGXe.kext # merged into NootedYellow (formerly NootedGreen)
+rm -rf /Library/Extensions/NootedGreen.kext # renamed to NootedYellow
 for k in kext/build/IVSHMEM; do
   n=$(basename $k).kext
   rm -rf /Library/Extensions/$n
@@ -26,7 +27,7 @@ if [ -d kext/AMFIPass.kext ]; then
 fi
 
 kexts=""
-for k in Lilu AMFIPass NootedGreen AppleIntelTGLGraphics IVSHMEM; do
+for k in Lilu AMFIPass NootedYellow AppleIntelTGLGraphics IVSHMEM; do
   kexts="$kexts -p /Library/Extensions/$k.kext"
 done
 

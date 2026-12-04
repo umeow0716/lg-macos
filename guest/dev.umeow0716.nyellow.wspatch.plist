@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.umeow0716.nyellow.wspatch</string>
+  <key>ProgramArguments</key><array><string>/usr/local/libexec/nyellow-wspatch.sh</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>StandardOutPath</key><string>/var/log/nyellow-wspatch.log</string>
+  <key>StandardErrorPath</key><string>/var/log/nyellow-wspatch.log</string>
+</dict>
+</plist>

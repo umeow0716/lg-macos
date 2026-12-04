@@ -409,7 +409,7 @@ static void sck_initOptions(void)
     {
       .module         = "sck",
       .name           = "kernelCursor",
-      .description    = "Take the cursor from NootedGreen's NGCursor service when present",
+      .description    = "Take the cursor from NootedYellow's NYCursor service when present",
       .type           = OPTION_TYPE_BOOL,
       .value.x_bool   = true
     },
@@ -1015,10 +1015,10 @@ typedef int      (*SLSMainConnectionIDFn)(void);
 typedef CGError  (*SLSGetCurrentCursorLocationFn)(int cid, CGPoint * loc);
 typedef uint32_t (*SLSCurrentCursorSeedFn)(void);
 
-// NootedGreen's NGCursor service: the hardware cursor WindowServer drives,
+// NootedYellow's NYCursor service: the hardware cursor WindowServer drives,
 // handed over like Windows hands it to an indirect display driver. Must match
-// NGCursorShared in NootedGreen's kern_ndrv_refresh.cpp.
-struct NGCursorShared
+// NYCursorShared in NootedYellow's kern_ndrv_refresh.cpp.
+struct NYCursorShared
 {
   volatile uint32_t seq; // odd while the kernel writes
   int32_t  x, y;         // top-left of the image
@@ -1032,7 +1032,7 @@ struct NGCursorShared
 static bool kernelCursorLoop(void)
 {
   io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault,
-      IOServiceMatching("NGCursor"));
+      IOServiceMatching("NYCursor"));
   if (!service)
     return false;
   io_connect_t conn = 0;
@@ -1043,13 +1043,13 @@ static bool kernelCursorLoop(void)
   mach_vm_address_t addr = 0;
   mach_vm_size_t    size = 0;
   if (IOConnectMapMemory64(conn, 0, mach_task_self(), &addr, &size,
-        kIOMapAnywhere) != KERN_SUCCESS || size < sizeof(struct NGCursorShared))
+        kIOMapAnywhere) != KERN_SUCCESS || size < sizeof(struct NYCursorShared))
   {
     IOServiceClose(conn);
     return false;
   }
-  const volatile struct NGCursorShared * shared = (const void *)addr;
-  DEBUG_INFO("Cursor           : NGCursor (event driven)");
+  const volatile struct NYCursorShared * shared = (const void *)addr;
+  DEBUG_INFO("Cursor           : NYCursor (event driven)");
 
   uint32_t seen = 0, lastShape = 0;
   bool haveShape = false;
@@ -1063,7 +1063,7 @@ static bool kernelCursorLoop(void)
       break;
 
     CapturePointer pointer = { 0 };
-    struct NGCursorShared now;
+    struct NYCursorShared now;
     void   * data = NULL;
     uint32_t dataSize = 0;
     for (;;)
@@ -1072,7 +1072,7 @@ static bool kernelCursorLoop(void)
       if (seq & 1)
         continue;
       __atomic_thread_fence(__ATOMIC_ACQUIRE);
-      memcpy(&now, (const void *)shared, offsetof(struct NGCursorShared, pixels));
+      memcpy(&now, (const void *)shared, offsetof(struct NYCursorShared, pixels));
       pointer.shapeUpdate = false;
       if (now.width && (!haveShape || now.shapeSerial != lastShape) &&
           now.width <= 256 && now.height <= 256 &&
