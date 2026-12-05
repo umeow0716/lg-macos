@@ -1051,18 +1051,101 @@ static bool kernelCursorLoop(void)
   const volatile struct NYCursorShared * shared = (const void *)addr;
   DEBUG_INFO("Cursor           : NYCursor (event driven)");
 
+  // A capture that includes the cursor (QuickTime or Shift-Cmd-5 recording,
+  // screencapture -C) makes WindowServer draw the cursor into the
+  // framebuffer: the hardware cursor goes hidden and stops moving, and this
+  // stream, which leaves the cursor out, has none either. Follow
+  // WindowServer's scoreboard while that lasts. (SLSHardwareCursorActive
+  // drops for any capture, this stream's own included.)
+  void * sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/"
+      "SkyLight", RTLD_LAZY);
+  int (*drawnInFramebuffer)(void) = sl ?
+    dlsym(sl, "SLCursorIsDrawnInFramebuffer") : NULL;
+  SLSMainConnectionIDFn mainConnection = sl ?
+    (SLSMainConnectionIDFn)dlsym(sl, "SLSMainConnectionID") : NULL;
+  SLSGetCurrentCursorLocationFn cursorLocation = sl ?
+    (SLSGetCurrentCursorLocationFn)dlsym(sl, "SLSGetCurrentCursorLocation") :
+    NULL;
+  SLSCurrentCursorSeedFn cursorSeed = sl ?
+    (SLSCurrentCursorSeedFn)dlsym(sl, "SLSCurrentCursorSeed") : NULL;
+  if (!mainConnection || !cursorLocation || !cursorSeed)
+    drawnInFramebuffer = NULL;
+  const int cid = drawnInFramebuffer ? mainConnection() : 0;
+  bool soft = false;
+  uint32_t softSeed = 0;
+  NSPoint softHot = { 0 };
+  CGRect bounds = CGRectNull;
+  uint64_t boundsTime = 0;
+
   uint32_t seen = 0, lastShape = 0;
   bool haveShape = false;
   int lastX = INT_MIN, lastY = INT_MIN;
   bool lastVisible = false;
   while (!atomic_load(&this->stopped))
   {
-    uint64_t in[2] = { seen, 100 }, out = 0;
+    // in software mode nothing signals a move: poll at 500 Hz
+    uint64_t in[2] = { seen, soft ? 2 : 100 }, out = 0;
     uint32_t outCount = 1;
     if (IOConnectCallScalarMethod(conn, 0, in, 2, &out, &outCount) != KERN_SUCCESS)
       break;
 
+    const bool wasSoft = soft;
+    soft = drawnInFramebuffer && (drawnInFramebuffer() & 0xff);
+    if (soft != wasSoft)
+    {
+      DEBUG_INFO("Cursor           : %s", soft ?
+          "drawn into the framebuffer (capture with cursor), following WindowServer" :
+          "NYCursor");
+      // resend everything from the source taking over
+      haveShape = false;
+      softSeed  = 0;
+      lastX     = INT_MIN;
+    }
+
     CapturePointer pointer = { 0 };
+    if (soft)
+    {
+      @autoreleasepool
+      {
+        const uint32_t seed = cursorSeed();
+        if (seed != softSeed)
+        {
+          NSCursor * cursor = [NSCursor currentSystemCursor];
+          if (cursor && sendCursorShape(cursor, &pointer))
+          {
+            softHot  = cursor.hotSpot;
+            softSeed = seed;
+          }
+        }
+      }
+      const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+      if (now - boundsTime > 1000000000ULL)
+      {
+        bounds     = CGDisplayBounds(this->displayID);
+        boundsTime = now;
+      }
+      CGPoint loc;
+      cursorLocation(cid, &loc);
+      const int  x       = (int)(loc.x - bounds.origin.x) - (int)softHot.x;
+      const int  y       = (int)(loc.y - bounds.origin.y) - (int)softHot.y;
+      const bool visible = CGRectContainsPoint(bounds, loc);
+      seen = shared->seq;
+      if (x != lastX || y != lastY || visible != lastVisible ||
+          pointer.shapeUpdate)
+      {
+        pointer.positionUpdate = true;
+        pointer.x       = x;
+        pointer.y       = y;
+        pointer.visible = visible;
+        lastX = x;
+        lastY = y;
+        lastVisible = visible;
+      }
+      if (pointer.positionUpdate || pointer.shapeUpdate)
+        this->postPointerBufferFn(&pointer);
+      continue;
+    }
+
     struct NYCursorShared now;
     void   * data = NULL;
     uint32_t dataSize = 0;
