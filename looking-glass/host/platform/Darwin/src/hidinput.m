@@ -135,6 +135,13 @@ static IOHIDUserDeviceRef device[DEV_COUNT];
 static uint64_t           state;
 static _Atomic(int)       leds = -1;
 static uint16_t           consumerUsage = UINT16_MAX;
+// Num Lock and Scroll Lock have no state in macOS (0x53 is the keypad Clear
+// key there) and it never lights their LEDs, so the client's lock-key sync
+// tapped Num Lock every lease period forever, and each tap closed menus and
+// dialogs. Those two keys stop here and toggle LEDs kept by this sink.
+#define LED_NUM_LOCK    0x01
+#define LED_SCROLL_LOCK 0x04
+static uint8_t            lockLEDs, lockHeld;
 static bool               absUsed;
 static uint16_t           absX, absY;
 
@@ -223,6 +230,7 @@ bool inputSink_reset(void)
   const struct KeyboardReport      kbd = { .id = REPORT_KEYBOARD };
   const struct ConsumerReport      con = { .id = REPORT_CONSUMER };
   consumerUsage = 0;
+  lockHeld      = 0;
   return (!absUsed || submit(DEV_ABSOLUTE, &abs, sizeof(abs))) &&
     submit(DEV_RELATIVE, &rel, sizeof(rel)) &&
     submit(DEV_KEYBOARD, &kbd, sizeof(kbd)) &&
@@ -284,14 +292,19 @@ bool inputSink_keyboard(uint8_t modifiers, const uint8_t keys[6])
   struct KeyboardReport r = { .id = REPORT_KEYBOARD, .modifiers = modifiers };
   uint16_t consumer = 0;
   unsigned n = 0;
+  uint8_t held = 0;
   for (unsigned i = 0; i < 6; ++i)
     switch (keys[i])
     {
+      case 0x53: held |= LED_NUM_LOCK;    break;
+      case 0x47: held |= LED_SCROLL_LOCK; break;
       case 0x7f: if (!consumer) consumer = 0xe2; break;
       case 0x80: if (!consumer) consumer = 0xe9; break;
       case 0x81: if (!consumer) consumer = 0xea; break;
       default:   r.keys[n++] = keys[i];          break;
     }
+  lockLEDs ^= held & ~lockHeld;
+  lockHeld  = held;
 
   if (!submit(DEV_KEYBOARD, &r, sizeof(r)))
     return false;
@@ -306,9 +319,12 @@ bool inputSink_keyboard(uint8_t modifiers, const uint8_t keys[6])
 
 bool inputSink_keyboardLEDs(uint8_t * out)
 {
-  const int value = atomic_load(&leds);
-  if (value < 0)
+  // macOS sends the LED report only when Caps Lock changes: until then the
+  // LEDs are off, so the client's sync still gets an answer
+  if (!state)
     return false;
-  *out = (uint8_t)value;
+  const int value = atomic_load(&leds);
+  *out = (uint8_t)(((value < 0 ? 0 : value) &
+        ~(LED_NUM_LOCK | LED_SCROLL_LOCK)) | lockLEDs);
   return true;
 }
